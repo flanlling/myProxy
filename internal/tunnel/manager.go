@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -201,10 +202,12 @@ type sshTunnel struct {
 	hub            *monitor.Hub
 	onSaveFP       FingerprintSaveFunc
 
-	wantedRunning  bool
-	cancel         context.CancelFunc
-	client         *ssh.Client
-	socksServer    *proxy.SOCKS5Server
+	wantedRunning   bool
+	cancel          context.CancelFunc
+	client          *ssh.Client
+	socksServer     *proxy.SOCKS5Server
+	localForwarders []net.Listener
+	activeForwards  []string
 
 	state          string
 	connectedAt    *time.Time
@@ -257,8 +260,24 @@ func (t *sshTunnel) configChanged(next config.TunnelConfig) bool {
 		c.Password != next.Password ||
 		c.ExposeLocalSocks != next.ExposeLocalSocks ||
 		c.LocalSocksAddr != next.LocalSocksAddr ||
+		localForwardsChanged(c.LocalForwards, next.LocalForwards) ||
 		c.KeepaliveInterval != next.KeepaliveInterval ||
 		c.HostKeyPolicy != next.HostKeyPolicy
+}
+
+func localForwardsChanged(a, b []config.PortForwardConfig) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	for i := range a {
+		if a[i].BindAddr != b[i].BindAddr ||
+			a[i].LocalPort != b[i].LocalPort ||
+			a[i].RemoteHost != b[i].RemoteHost ||
+			a[i].RemotePort != b[i].RemotePort {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *sshTunnel) isWantedRunning() bool {
@@ -297,6 +316,9 @@ func (t *sshTunnel) stop() {
 	t.client = nil
 	socks := t.socksServer
 	t.socksServer = nil
+	forwarders := t.localForwarders
+	t.localForwarders = nil
+	t.activeForwards = nil
 	t.state = "disconnected"
 	t.connectedAt = nil
 	t.lastError = ""
@@ -305,6 +327,9 @@ func (t *sshTunnel) stop() {
 
 	if cancel != nil {
 		cancel()
+	}
+	for _, ln := range forwarders {
+		_ = ln.Close()
 	}
 	if socks != nil {
 		_ = socks.Close()
@@ -380,9 +405,20 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 			continue
 		}
 
-		// Connected! Start optional local SOCKS5 listener if enabled.
+		// Connected! Start optional local SOCKS5 listener (-D) and static local port forwards (-L).
 		now := time.Now()
 		latency := time.Since(start).Milliseconds()
+
+		// Publish the live client before starting listeners so early incoming connections can dial immediately.
+		t.mu.Lock()
+		if ctx.Err() != nil {
+			t.mu.Unlock()
+			_ = client.Close()
+			return
+		}
+		t.client = client
+		t.mu.Unlock()
+
 		var localSocks *proxy.SOCKS5Server
 		var boundAddr string
 		if cfg.ExposeLocalSocks && cfg.LocalSocksAddr != "" {
@@ -405,17 +441,23 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 			}
 		}
 
+		localForwarders, activeForwards := t.startLocalForwards(ctx, cfg)
+
 		t.mu.Lock()
 		if ctx.Err() != nil {
 			t.mu.Unlock()
+			for _, ln := range localForwarders {
+				_ = ln.Close()
+			}
 			if localSocks != nil {
 				_ = localSocks.Close()
 			}
 			_ = client.Close()
 			return
 		}
-		t.client = client
 		t.socksServer = localSocks
+		t.localForwarders = localForwarders
+		t.activeForwards = activeForwards
 		t.state = "connected"
 		t.connectedAt = &now
 		t.latencyMs = latency
@@ -425,8 +467,15 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 		backoff = 0
 		t.publishStatus()
 
+		var parts []string
 		if boundAddr != "" {
-			t.log("info", "SSH 隧道 [%s] 已连接 (%dms)，本地 SOCKS5 监听: %s", cfg.Name, latency, boundAddr)
+			parts = append(parts, fmt.Sprintf("本地 SOCKS5: %s", boundAddr))
+		}
+		if len(activeForwards) > 0 {
+			parts = append(parts, fmt.Sprintf("本地端口转发 (-L): %d/%d 个就绪", len(activeForwards), len(cfg.LocalForwards)))
+		}
+		if len(parts) > 0 {
+			t.log("info", "SSH 隧道 [%s] 已连接 (%dms)，%s", cfg.Name, latency, strings.Join(parts, "；"))
 		} else {
 			t.log("info", "SSH 隧道 [%s] 已连接 (%dms，内置直连通道就绪)", cfg.Name, latency)
 		}
@@ -434,7 +483,7 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 		// Run keepalive + wait until disconnection
 		reason := t.watchConnection(ctx, client, cfg)
 
-		// Clean up broken client & local listener before reconnecting
+		// Clean up broken client & local listeners before reconnecting
 		t.mu.Lock()
 		if t.client == client {
 			t.client = nil
@@ -442,8 +491,15 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 		if t.socksServer == localSocks {
 			t.socksServer = nil
 		}
+		if len(t.localForwarders) > 0 {
+			t.localForwarders = nil
+			t.activeForwards = nil
+		}
 		t.connectedAt = nil
 		t.mu.Unlock()
+		for _, ln := range localForwarders {
+			_ = ln.Close()
+		}
 		if localSocks != nil {
 			_ = localSocks.Close()
 		}
@@ -548,6 +604,77 @@ func (t *sshTunnel) dialContext(ctx context.Context, network, addr string) (net.
 	return &countedTunnelConn{Conn: conn, tunnel: t}, nil
 }
 
+func (t *sshTunnel) startLocalForwards(ctx context.Context, cfg config.TunnelConfig) ([]net.Listener, []string) {
+	if len(cfg.LocalForwards) == 0 {
+		return nil, nil
+	}
+	listeners := make([]net.Listener, 0, len(cfg.LocalForwards))
+	active := make([]string, 0, len(cfg.LocalForwards))
+	for _, fw := range cfg.LocalForwards {
+		if fw.LocalPort < 0 || fw.LocalPort > 65535 || strings.TrimSpace(fw.RemoteHost) == "" || fw.RemotePort <= 0 || fw.RemotePort > 65535 {
+			t.log("warn", "SSH 隧道 [%s] 跳过无效的本地转发规则: %+v", cfg.Name, fw)
+			continue
+		}
+		bindAddr := strings.TrimSpace(fw.BindAddr)
+		if bindAddr == "" {
+			bindAddr = "127.0.0.1"
+		}
+		listenAddr := net.JoinHostPort(bindAddr, strconv.Itoa(fw.LocalPort))
+		targetAddr := net.JoinHostPort(strings.TrimSpace(fw.RemoteHost), strconv.Itoa(fw.RemotePort))
+		ln, err := net.Listen("tcp", listenAddr)
+		if err != nil {
+			t.log("warn", "SSH 隧道 [%s] 启动本地端口转发 %s -> %s 失败: %v", cfg.Name, listenAddr, targetAddr, err)
+			continue
+		}
+		actualAddr := ln.Addr().String()
+		listeners = append(listeners, ln)
+		active = append(active, fmt.Sprintf("%s -> %s", actualAddr, targetAddr))
+		go t.serveLocalForward(ctx, ln, targetAddr)
+	}
+	return listeners, active
+}
+
+func (t *sshTunnel) serveLocalForward(ctx context.Context, ln net.Listener, targetAddr string) {
+	for {
+		clientConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(c net.Conn) {
+			defer c.Close()
+			dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			remoteConn, err := t.dialContext(dctx, "tcp", targetAddr)
+			cancel()
+			if err != nil {
+				t.log("warn", "SSH 本地转发目标 %s 失败: %v", targetAddr, err)
+				return
+			}
+			defer remoteConn.Close()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				n, _ := io.Copy(remoteConn, c)
+				if cw, ok := remoteConn.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+				if t.hub != nil && n > 0 {
+					t.hub.AddGlobalTraffic(n, 0)
+				}
+			}()
+
+			n, _ := io.Copy(c, remoteConn)
+			if cw, ok := c.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+			if t.hub != nil && n > 0 {
+				t.hub.AddGlobalTraffic(0, n)
+			}
+			<-done
+		}(clientConn)
+	}
+}
+
 func (t *sshTunnel) publishStatus() {
 	if t.hub == nil {
 		return
@@ -558,6 +685,11 @@ func (t *sshTunnel) publishStatus() {
 		socksAddr = t.socksServer.Addr()
 	} else if t.cfg.ExposeLocalSocks {
 		socksAddr = t.cfg.LocalSocksAddr
+	}
+	var activeFws []string
+	if len(t.activeForwards) > 0 {
+		activeFws = make([]string, len(t.activeForwards))
+		copy(activeFws, t.activeForwards)
 	}
 	var connAt *time.Time
 	if t.connectedAt != nil {
@@ -572,6 +704,7 @@ func (t *sshTunnel) publishStatus() {
 		Username:       t.cfg.Username,
 		State:          t.state,
 		LocalSocksAddr: socksAddr,
+		ActiveForwards: activeFws,
 		ConnectedAt:    connAt,
 		ReconnectCount: t.reconnectCount,
 		ActiveChannels: t.activeChannels.Load(),

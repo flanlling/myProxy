@@ -100,27 +100,36 @@ type GeneralConfig struct {
 	LogLevel              string `yaml:"log_level" json:"logLevel"`
 }
 
-// TunnelConfig configures a built-in native SSH dynamic tunnel.
+// PortForwardConfig configures a static SSH local port forward (-L [bind_addr:]local_port:remote_host:remote_port).
+type PortForwardConfig struct {
+	BindAddr   string `yaml:"bind_addr,omitempty" json:"bindAddr"`
+	LocalPort  int    `yaml:"local_port" json:"localPort"`
+	RemoteHost string `yaml:"remote_host" json:"remoteHost"`
+	RemotePort int    `yaml:"remote_port" json:"remotePort"`
+}
+
+// TunnelConfig configures a built-in native SSH tunnel (dynamic -D and/or static -L port forwards).
 type TunnelConfig struct {
-	ID                   string `yaml:"id" json:"id"`
-	Name                 string `yaml:"name" json:"name"`
-	Enabled              bool   `yaml:"enabled" json:"enabled"`
-	AutoConnect          bool   `yaml:"auto_connect" json:"autoConnect"`
-	Host                 string `yaml:"host" json:"host"`
-	Port                 int    `yaml:"port" json:"port"`
-	Username             string `yaml:"username" json:"username"`
-	AuthType             string `yaml:"auth_type" json:"authType"` // "key" or "password"
-	PrivateKeyPath       string `yaml:"private_key_path,omitempty" json:"privateKeyPath"`
-	Passphrase           string `yaml:"passphrase,omitempty" json:"passphrase"`
-	Password             string `yaml:"password,omitempty" json:"password"`
-	ExposeLocalSocks     bool   `yaml:"expose_local_socks" json:"exposeLocalSocks"`
-	LocalSocksAddr       string `yaml:"local_socks_addr,omitempty" json:"localSocksAddr"`
-	KeepaliveInterval    int    `yaml:"keepalive_interval" json:"keepaliveInterval"` // seconds
-	KeepaliveMaxMissed   int    `yaml:"keepalive_max_missed" json:"keepaliveMaxMissed"`
-	AutoReconnect        bool   `yaml:"auto_reconnect" json:"autoReconnect"`
-	ReconnectDelaySec    int    `yaml:"reconnect_delay_sec" json:"reconnectDelaySec"`
-	HostKeyPolicy        string `yaml:"host_key_policy" json:"hostKeyPolicy"` // "tofu", "strict", "insecure"
-	KnownHostFingerprint string `yaml:"known_host_fingerprint,omitempty" json:"knownHostFingerprint"`
+	ID                   string              `yaml:"id" json:"id"`
+	Name                 string              `yaml:"name" json:"name"`
+	Enabled              bool                `yaml:"enabled" json:"enabled"`
+	AutoConnect          bool                `yaml:"auto_connect" json:"autoConnect"`
+	Host                 string              `yaml:"host" json:"host"`
+	Port                 int                 `yaml:"port" json:"port"`
+	Username             string              `yaml:"username" json:"username"`
+	AuthType             string              `yaml:"auth_type" json:"authType"` // "key" or "password"
+	PrivateKeyPath       string              `yaml:"private_key_path,omitempty" json:"privateKeyPath"`
+	Passphrase           string              `yaml:"passphrase,omitempty" json:"passphrase"`
+	Password             string              `yaml:"password,omitempty" json:"password"`
+	ExposeLocalSocks     bool                `yaml:"expose_local_socks" json:"exposeLocalSocks"`
+	LocalSocksAddr       string              `yaml:"local_socks_addr,omitempty" json:"localSocksAddr"`
+	LocalForwards        []PortForwardConfig `yaml:"local_forwards,omitempty" json:"localForwards"`
+	KeepaliveInterval    int                 `yaml:"keepalive_interval" json:"keepaliveInterval"` // seconds
+	KeepaliveMaxMissed   int                 `yaml:"keepalive_max_missed" json:"keepaliveMaxMissed"`
+	AutoReconnect        bool                `yaml:"auto_reconnect" json:"autoReconnect"`
+	ReconnectDelaySec    int                 `yaml:"reconnect_delay_sec" json:"reconnectDelaySec"`
+	HostKeyPolicy        string              `yaml:"host_key_policy" json:"hostKeyPolicy"` // "tofu", "strict", "insecure"
+	KnownHostFingerprint string              `yaml:"known_host_fingerprint,omitempty" json:"knownHostFingerprint"`
 }
 
 // ProxyConfig configures an upstream SOCKS5 or HTTP CONNECT proxy server.
@@ -268,6 +277,17 @@ func (p *Profile) Normalize() {
 		if p.Tunnels[i].LocalSocksAddr == "" && p.Tunnels[i].ExposeLocalSocks {
 			p.Tunnels[i].LocalSocksAddr = "127.0.0.1:11080"
 		}
+		if p.Tunnels[i].LocalForwards == nil {
+			p.Tunnels[i].LocalForwards = []PortForwardConfig{}
+		}
+		for j := range p.Tunnels[i].LocalForwards {
+			if strings.TrimSpace(p.Tunnels[i].LocalForwards[j].BindAddr) == "" {
+				p.Tunnels[i].LocalForwards[j].BindAddr = "127.0.0.1"
+			} else {
+				p.Tunnels[i].LocalForwards[j].BindAddr = strings.TrimSpace(p.Tunnels[i].LocalForwards[j].BindAddr)
+			}
+			p.Tunnels[i].LocalForwards[j].RemoteHost = strings.TrimSpace(p.Tunnels[i].LocalForwards[j].RemoteHost)
+		}
 	}
 	if p.Proxies == nil {
 		p.Proxies = []ProxyConfig{}
@@ -331,7 +351,11 @@ func (p Profile) Clone() Profile {
 	cp.V2Ray.Subscriptions = make([]V2RaySubscription, len(p.V2Ray.Subscriptions))
 	copy(cp.V2Ray.Subscriptions, p.V2Ray.Subscriptions)
 	cp.Tunnels = make([]TunnelConfig, len(p.Tunnels))
-	copy(cp.Tunnels, p.Tunnels)
+	for i, t := range p.Tunnels {
+		t.LocalForwards = make([]PortForwardConfig, len(p.Tunnels[i].LocalForwards))
+		copy(t.LocalForwards, p.Tunnels[i].LocalForwards)
+		cp.Tunnels[i] = t
+	}
 	cp.Proxies = make([]ProxyConfig, len(p.Proxies))
 	copy(cp.Proxies, p.Proxies)
 	cp.Rules = make([]RuleConfig, len(p.Rules))

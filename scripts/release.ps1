@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v1.1.0"
+    [string]$Version = "v1.2.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,6 +26,7 @@ $items = @(
     @("$root\LICENSE", "LICENSE")
 )
 
+Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 $zip = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)

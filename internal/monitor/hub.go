@@ -50,6 +50,7 @@ type TunnelStatus struct {
 	Username       string     `json:"username"`
 	State          string     `json:"state"` // disconnected | connecting | connected | reconnecting | error
 	LocalSocksAddr string     `json:"localSocksAddr,omitempty"`
+	ActiveForwards []string   `json:"activeForwards,omitempty"`
 	ConnectedAt    *time.Time `json:"connectedAt,omitempty"`
 	ReconnectCount int        `json:"reconnectCount"`
 	ActiveChannels int64      `json:"activeChannels"`

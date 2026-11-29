@@ -22,7 +22,7 @@ import (
 	"myproxifier/internal/v2ray"
 )
 
-const AppVersion = "1.1.0"
+const AppVersion = "1.2.0"
 
 // ImportNodesResult summarizes how many V2Ray nodes were imported.
 type ImportNodesResult struct {
@@ -353,9 +353,9 @@ func (s *Service) ParseSSHCommand(cmd string) (config.TunnelConfig, error) {
 	return tunnel.ParseSSHCommand(cmd, "")
 }
 
-// ImportSSHFile opens a native file dialog to pick a .bat/.cmd/.sh file and parses its ssh command.
+// ImportSSHFile opens a native file dialog to pick a .ps1/.bat/.cmd/.sh file and parses its ssh configuration.
 func (s *Service) ImportSSHFile() (config.TunnelConfig, error) {
-	path, err := s.PickFile("选择 SSH 启动脚本 (.bat / .cmd / .sh)", "*.bat;*.cmd;*.sh;*.txt")
+	path, err := s.PickFile("选择 SSH 启动脚本 (.ps1 / .bat / .cmd / .sh)", "*.ps1;*.bat;*.cmd;*.sh;*.txt")
 	if err != nil || path == "" {
 		return config.TunnelConfig{}, err
 	}

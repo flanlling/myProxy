@@ -24,6 +24,13 @@ export interface GeneralConfig {
   logLevel: string;
 }
 
+export interface PortForwardConfig {
+  bindAddr: string;
+  localPort: number;
+  remoteHost: string;
+  remotePort: number;
+}
+
 export interface TunnelConfig {
   id: string;
   name: string;
@@ -38,6 +45,7 @@ export interface TunnelConfig {
   password: string;
   exposeLocalSocks: boolean;
   localSocksAddr: string;
+  localForwards: PortForwardConfig[];
   keepaliveInterval: number;
   keepaliveMaxMissed: number;
   autoReconnect: boolean;
@@ -188,6 +196,7 @@ export interface TunnelStatus {
   username: string;
   state: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
   localSocksAddr?: string;
+  activeForwards?: string[];
   connectedAt?: string;
   reconnectCount: number;
   activeChannels: number;

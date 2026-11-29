@@ -13,7 +13,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { api, formatBytes, isWails } from '../api';
-import type { CheckResult, Profile, TunnelConfig, TunnelStatus } from '../types';
+import type { CheckResult, PortForwardConfig, Profile, TunnelConfig, TunnelStatus } from '../types';
 
 interface Props {
   profile: Profile;
@@ -36,6 +36,7 @@ const emptyTunnel = (): TunnelConfig => ({
   password: '',
   exposeLocalSocks: true,
   localSocksAddr: '127.0.0.1:11080',
+  localForwards: [],
   keepaliveInterval: 60,
   keepaliveMaxMissed: 3,
   autoReconnect: true,
@@ -43,6 +44,46 @@ const emptyTunnel = (): TunnelConfig => ({
   hostKeyPolicy: 'tofu',
   knownHostFingerprint: '',
 });
+
+const parseBatchForwardLines = (text: string): { items: PortForwardConfig[]; errors: string[] } => {
+  const items: PortForwardConfig[] = [];
+  const errors: string[] = [];
+  const lines = text.split(/\r?\n/);
+  for (const rawLine of lines) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    line = line.replace(/^-L\s*/i, '').replace(/^["']|["'],?$/g, '').trim();
+    if (!line) continue;
+    const parts = line.split(':');
+    let bindAddr = '127.0.0.1';
+    let localPortStr = '';
+    let remoteHost = '';
+    let remotePortStr = '';
+    if (parts.length === 3) {
+      [localPortStr, remoteHost, remotePortStr] = parts;
+    } else if (parts.length === 4) {
+      [bindAddr, localPortStr, remoteHost, remotePortStr] = parts;
+      if (!bindAddr) bindAddr = '127.0.0.1';
+      if (bindAddr === '*') bindAddr = '0.0.0.0';
+    } else {
+      errors.push(`格式无效: ${rawLine}`);
+      continue;
+    }
+    const localPort = Number(localPortStr);
+    const remotePort = Number(remotePortStr);
+    if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535 || !remoteHost.trim() || !Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
+      errors.push(`端口或主机无效: ${rawLine}`);
+      continue;
+    }
+    items.push({
+      bindAddr: bindAddr.trim(),
+      localPort,
+      remoteHost: remoteHost.trim(),
+      remotePort,
+    });
+  }
+  return { items, errors };
+};
 
 export const TunnelsView: React.FC<Props> = ({
   profile,
@@ -53,6 +94,8 @@ export const TunnelsView: React.FC<Props> = ({
   const [editing, setEditing] = useState<TunnelConfig | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [sshCmdText, setSshCmdText] = useState('');
+  const [batchForwardOpen, setBatchForwardOpen] = useState(false);
+  const [batchForwardText, setBatchForwardText] = useState('');
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<CheckResult | null>(null);
 
@@ -61,12 +104,19 @@ export const TunnelsView: React.FC<Props> = ({
 
   const openNew = () => {
     setTestResult(null);
+    setBatchForwardOpen(false);
+    setBatchForwardText('');
     setEditing(emptyTunnel());
   };
 
   const openEdit = (t: TunnelConfig) => {
     setTestResult(null);
-    setEditing({ ...t });
+    setBatchForwardOpen(false);
+    setBatchForwardText('');
+    setEditing({
+      ...t,
+      localForwards: (t.localForwards || []).map((fw) => ({ ...fw })),
+    });
   };
 
   const handleSave = async () => {
@@ -75,8 +125,17 @@ export const TunnelsView: React.FC<Props> = ({
       onNotify('请填写 SSH 服务器地址和用户名', false);
       return;
     }
+    const cleanForwards = (editing.localForwards || [])
+      .filter((fw) => fw.localPort > 0 && fw.remoteHost.trim() && fw.remotePort > 0)
+      .map((fw) => ({
+        bindAddr: fw.bindAddr.trim() || '127.0.0.1',
+        localPort: Number(fw.localPort),
+        remoteHost: fw.remoteHost.trim(),
+        remotePort: Number(fw.remotePort),
+      }));
     const payload = {
       ...editing,
+      localForwards: cleanForwards,
       name: editing.name.trim() || `${editing.username}@${editing.host}:${editing.port}`,
     };
     try {
@@ -143,8 +202,17 @@ export const TunnelsView: React.FC<Props> = ({
       if (parsed && parsed.host) {
         setImportOpen(false);
         setTestResult(null);
-        setEditing(parsed);
-        onNotify('已从脚本解析 SSH 隧道参数，请确认后保存');
+        setBatchForwardOpen(false);
+        setEditing({
+          ...parsed,
+          localForwards: parsed.localForwards || [],
+        });
+        const fwCount = parsed.localForwards?.length || 0;
+        onNotify(
+          fwCount > 0
+            ? `已解析 SSH 隧道及 ${fwCount} 条 -L 端口转发规则，请确认后保存`
+            : '已从脚本解析 SSH 隧道参数，请确认后保存'
+        );
       }
     } catch (e: any) {
       onNotify(e.message || '导入失败', false);
@@ -153,7 +221,7 @@ export const TunnelsView: React.FC<Props> = ({
 
   const handleParseCommand = async () => {
     if (!sshCmdText.trim()) {
-      onNotify('请粘贴 ssh 命令或 .bat 脚本内容', false);
+      onNotify('请粘贴 ssh 命令、.ps1 或 .bat 脚本内容', false);
       return;
     }
     try {
@@ -161,11 +229,67 @@ export const TunnelsView: React.FC<Props> = ({
       setImportOpen(false);
       setSshCmdText('');
       setTestResult(null);
-      setEditing(parsed);
-      onNotify('已解析 SSH 命令，请核对私钥路径后保存');
+      setBatchForwardOpen(false);
+      setEditing({
+        ...parsed,
+        localForwards: parsed.localForwards || [],
+      });
+      const fwCount = parsed.localForwards?.length || 0;
+      onNotify(
+        fwCount > 0
+          ? `已解析 SSH 配置及 ${fwCount} 条 -L 端口转发规则，请核对私钥路径后保存`
+          : '已解析 SSH 命令，请核对私钥路径后保存'
+      );
     } catch (e: any) {
       onNotify(e.message || '解析失败', false);
     }
+  };
+
+  const handleAddForwardRow = () => {
+    if (!editing) return;
+    setEditing({
+      ...editing,
+      localForwards: [
+        ...(editing.localForwards || []),
+        { bindAddr: '127.0.0.1', localPort: 0, remoteHost: '127.0.0.1', remotePort: 0 },
+      ],
+    });
+  };
+
+  const handleUpdateForwardRow = (idx: number, patch: Partial<PortForwardConfig>) => {
+    if (!editing) return;
+    const next = (editing.localForwards || []).map((fw, i) =>
+      i === idx ? { ...fw, ...patch } : fw
+    );
+    setEditing({ ...editing, localForwards: next });
+  };
+
+  const handleRemoveForwardRow = (idx: number) => {
+    if (!editing) return;
+    setEditing({
+      ...editing,
+      localForwards: (editing.localForwards || []).filter((_, i) => i !== idx),
+    });
+  };
+
+  const handleApplyBatchForwards = () => {
+    if (!editing || !batchForwardText.trim()) return;
+    const { items, errors } = parseBatchForwardLines(batchForwardText);
+    if (items.length === 0) {
+      onNotify(errors[0] || '未解析到有效的端口转发条目', false);
+      return;
+    }
+    setEditing({
+      ...editing,
+      localForwards: [...(editing.localForwards || []), ...items],
+    });
+    setBatchForwardText('');
+    setBatchForwardOpen(false);
+    onNotify(
+      errors.length > 0
+        ? `已追加 ${items.length} 条端口转发（忽略 ${errors.length} 条无效行）`
+        : `已追加 ${items.length} 条本地端口转发`
+    );
   };
 
   const renderStateBadge = (state?: string) => {
@@ -212,7 +336,7 @@ export const TunnelsView: React.FC<Props> = ({
         </div>
         <div className="panel-tools">
           <button className="btn" onClick={() => setImportOpen(true)}>
-            <FileCode size={14} /> 导入 SSH 命令 / .bat
+            <FileCode size={14} /> 导入 SSH 脚本 (.ps1 / .bat)
           </button>
           <button className="btn primary" onClick={openNew}>
             <Plus size={14} /> 新建 SSH 隧道
@@ -225,13 +349,13 @@ export const TunnelsView: React.FC<Props> = ({
           <div className="empty-state">
             <Terminal size={36} strokeWidth={1.5} />
             <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>尚未配置 SSH 隧道</div>
-            <div style={{ maxWidth: 460 }}>
-              可直接点击“导入 SSH 命令 / .bat”导入类似 <code>sshd.bat</code> 的配置，或手动新建隧道。
-              连接后既可在“分流规则”中直接作为出口使用，也可同时暴露本地 SOCKS5 端口（如 127.0.0.1:11080）。
+            <div style={{ maxWidth: 480 }}>
+              可直接点击“导入 SSH 脚本 (.ps1 / .bat)”导入类似 <code>SSH-Tunnel.ps1</code>、<code>Start-Tunnel.bat</code> 或 <code>sshd.bat</code> 的配置，或手动新建隧道。
+              原生同时支持 <code>-D</code> 动态 SOCKS5 与多条 <code>-L</code> 本地端口转发。
             </div>
             <div style={{ display: 'flex', gap: 10, marginTop: 6 }}>
               <button className="btn" onClick={() => setImportOpen(true)}>
-                <FileCode size={14} /> 导入 sshd.bat / 命令
+                <FileCode size={14} /> 导入 .ps1 / .bat / 命令
               </button>
               <button className="btn primary" onClick={openNew}>
                 <Plus size={14} /> 新建隧道
@@ -278,7 +402,17 @@ export const TunnelsView: React.FC<Props> = ({
                     <div>
                       本地 SOCKS5：
                       <strong className="mono" style={{ color: t.exposeLocalSocks ? '#4ade80' : 'var(--text-muted)' }}>
-                        {t.exposeLocalSocks ? st?.localSocksAddr || t.localSocksAddr : '仅内置通道'}
+                        {t.exposeLocalSocks ? st?.localSocksAddr || t.localSocksAddr : '未开启'}
+                      </strong>
+                    </div>
+                    <div>
+                      端口转发 (-L)：
+                      <strong className="mono" style={{ color: (t.localForwards?.length || 0) > 0 ? '#38bdf8' : 'var(--text-muted)' }}>
+                        {(t.localForwards?.length || 0) > 0
+                          ? st?.state === 'connected'
+                            ? `${st.activeForwards?.length ?? 0}/${t.localForwards.length} 活跃`
+                            : `${t.localForwards.length} 条规则`
+                          : '无'}
                       </strong>
                     </div>
                     <div>
@@ -288,18 +422,32 @@ export const TunnelsView: React.FC<Props> = ({
                       </strong>
                     </div>
                     <div>
-                      累计流量：
+                      累计流量 / 重连：
                       <strong className="mono" style={{ color: 'var(--text-primary)' }}>
-                        ↑{formatBytes(st?.bytesSent ?? 0)} ↓{formatBytes(st?.bytesRecv ?? 0)}
-                      </strong>
-                    </div>
-                    <div>
-                      重连次数：
-                      <strong className="mono" style={{ color: 'var(--text-primary)' }}>
-                        {st?.reconnectCount ?? 0}
+                        ↑{formatBytes(st?.bytesSent ?? 0)} ↓{formatBytes(st?.bytesRecv ?? 0)} ({st?.reconnectCount ?? 0})
                       </strong>
                     </div>
                   </div>
+
+                  {(t.localForwards?.length || 0) > 0 && (
+                    <div className="forward-list">
+                      {t.localForwards.map((fw, idx) => {
+                        const bind = fw.bindAddr || '127.0.0.1';
+                        const fullLabel = `${bind}:${fw.localPort} -> ${fw.remoteHost}:${fw.remotePort}`;
+                        const shortLabel = `${bind === '127.0.0.1' ? '' : bind}:${fw.localPort} → ${fw.remoteHost}:${fw.remotePort}`;
+                        const isActive = st?.state === 'connected' && (st.activeForwards || []).includes(fullLabel);
+                        return (
+                          <span
+                            key={`${fw.bindAddr}-${fw.localPort}-${fw.remoteHost}-${fw.remotePort}-${idx}`}
+                            className={`forward-chip ${isActive ? 'active' : ''}`}
+                            title={fullLabel}
+                          >
+                            {shortLabel}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {st?.lastError && (
                     <div
@@ -349,12 +497,12 @@ export const TunnelsView: React.FC<Props> = ({
         )}
       </div>
 
-      {/* Import SSH command / .bat modal */}
+      {/* Import SSH command / .ps1 / .bat modal */}
       {importOpen && (
         <div className="modal-backdrop" onClick={() => setImportOpen(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <span>导入 SSH 命令或 .bat 启动脚本</span>
+              <span>导入 SSH 命令或 .ps1 / .bat 启动脚本</span>
               <button className="btn sm" onClick={() => setImportOpen(false)}>关闭</button>
             </div>
             <div className="modal-body">
@@ -363,20 +511,21 @@ export const TunnelsView: React.FC<Props> = ({
                   <div>
                     <div style={{ fontWeight: 600 }}>直接选择本地脚本文件（推荐）</div>
                     <div className="muted" style={{ fontSize: 12 }}>
-                      自动解析同目录下的相对路径私钥（如 <code>-i id_ed25519</code>）
+                      支持 <code>.ps1</code>、<code>.bat</code>（自动跟踪 <code>-File</code> 目标脚本）并自动解析 <code>$PSScriptRoot</code> / 同目录私钥
                     </div>
                   </div>
                   <button className="btn primary" onClick={handleImportFile}>
-                    <FolderOpen size={14} /> 选择 .bat / .sh 文件
+                    <FolderOpen size={14} /> 选择 .ps1 / .bat / .sh
                   </button>
                 </div>
               )}
 
               <div className="field">
-                <label>或直接粘贴 SSH 命令</label>
+                <label>或直接粘贴 SSH 命令 / PowerShell 脚本内容</label>
                 <textarea
                   className="textarea"
-                  placeholder="例如：ssh -D 127.0.0.1:11080 -N -C -o ServerAliveInterval=60 admin@example.com -p 2222 -i C:\keys\id_ed25519"
+                  style={{ minHeight: 110 }}
+                  placeholder={'支持：\n1) ssh -D 127.0.0.1:11080 -L 5432:172.17.31.15:5432 -N root@host -p 22 -i key.pem\n2) 直接粘贴完整的 SSH-Tunnel.ps1（含 $tunnelArgs = @( "-L", ... ) 数组）'}
                   value={sshCmdText}
                   onChange={(e) => setSshCmdText(e.target.value)}
                 />
@@ -384,7 +533,7 @@ export const TunnelsView: React.FC<Props> = ({
             </div>
             <div className="modal-footer">
               <span className="muted" style={{ fontSize: 11.5 }}>
-                支持解析 -D / -p / -i / -l / -o ServerAliveInterval 等参数
+                支持解析 -D / 多条 -L / -p / -i / -l / -o ServerAliveInterval 等参数
               </span>
               <button className="btn primary" onClick={handleParseCommand}>
                 解析并填入配置
@@ -397,7 +546,7 @@ export const TunnelsView: React.FC<Props> = ({
       {/* Tunnel Editor Modal */}
       {editing && (
         <div className="modal-backdrop" onClick={() => setEditing(null)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <span>{editing.id ? '编辑 SSH 隧道' : '新建 SSH 隧道'}</span>
               <button className="btn sm" onClick={() => setEditing(null)}>关闭</button>
@@ -548,6 +697,120 @@ export const TunnelsView: React.FC<Props> = ({
                     />
                   </div>
                 )}
+
+                <div className="field full">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <label style={{ margin: 0 }}>
+                      本地端口转发（等价于多条 <code>ssh -L</code>，当前 {(editing.localForwards || []).length} 条）
+                    </label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => setBatchForwardOpen((v) => !v)}
+                      >
+                        {batchForwardOpen ? '收起批量粘贴' : '批量粘贴'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn sm primary"
+                        onClick={handleAddForwardRow}
+                      >
+                        <Plus size={12} /> 添加转发
+                      </button>
+                    </div>
+                  </div>
+
+                  {batchForwardOpen && (
+                    <div
+                      style={{
+                        background: '#0f172a',
+                        border: '1px solid var(--border)',
+                        borderRadius: 7,
+                        padding: 8,
+                        marginBottom: 8,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <textarea
+                        className="textarea"
+                        style={{ minHeight: 74 }}
+                        placeholder={'每行一条，支持：\n5432:172.17.31.15:5432\n127.0.0.1:8080:localhost:8080\n-L 6379:172.17.31.15:6379'}
+                        value={batchForwardText}
+                        onChange={(e) => setBatchForwardText(e.target.value)}
+                      />
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                        <button type="button" className="btn sm" onClick={() => setBatchForwardOpen(false)}>
+                          取消
+                        </button>
+                        <button type="button" className="btn sm primary" onClick={handleApplyBatchForwards}>
+                          追加到列表
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {(editing.localForwards || []).length > 0 ? (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 190, overflowY: 'auto', paddingRight: 2 }}>
+                      <div className="forward-editor-row muted" style={{ fontSize: 11 }}>
+                        <span>本地绑定 IP</span>
+                        <span>本地端口</span>
+                        <span>远端目标主机</span>
+                        <span>远端端口</span>
+                        <span />
+                      </div>
+                      {(editing.localForwards || []).map((fw, idx) => (
+                        <div className="forward-editor-row" key={idx}>
+                          <input
+                            className="input mono"
+                            placeholder="127.0.0.1"
+                            value={fw.bindAddr}
+                            onChange={(e) => handleUpdateForwardRow(idx, { bindAddr: e.target.value })}
+                          />
+                          <input
+                            type="number"
+                            className="input mono"
+                            placeholder="5432"
+                            value={fw.localPort || ''}
+                            onChange={(e) =>
+                              handleUpdateForwardRow(idx, { localPort: Number(e.target.value) || 0 })
+                            }
+                          />
+                          <input
+                            className="input mono"
+                            placeholder="172.17.31.15 或 localhost"
+                            value={fw.remoteHost}
+                            onChange={(e) => handleUpdateForwardRow(idx, { remoteHost: e.target.value })}
+                          />
+                          <input
+                            type="number"
+                            className="input mono"
+                            placeholder="5432"
+                            value={fw.remotePort || ''}
+                            onChange={(e) =>
+                              handleUpdateForwardRow(idx, { remotePort: Number(e.target.value) || 0 })
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn sm danger"
+                            title="删除该条转发"
+                            onClick={() => handleRemoveForwardRow(idx)}
+                            style={{ padding: '4px 6px', justifyContent: 'center' }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="muted" style={{ fontSize: 11.5 }}>
+                      暂未配置本地端口转发（导入含 <code>-L</code> 的脚本时会自动填充）
+                    </div>
+                  )}
+                </div>
 
                 <div className="field">
                   <label className="checkbox-row">
