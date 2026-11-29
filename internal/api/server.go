@@ -33,6 +33,7 @@ func NewServer(addr string, svc *app.Service, staticAssets fs.FS) *Server {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/system", s.handleSystem)
+	mux.HandleFunc("/api/autostart", s.handleAutoStart)
 	mux.HandleFunc("/api/interception/toggle", s.handleToggleInterception)
 	mux.HandleFunc("/api/profile", s.handleProfile)
 	mux.HandleFunc("/api/profile/export", s.handleExportProfile)
@@ -90,6 +91,26 @@ func (s *Server) Close() error {
 
 func (s *Server) handleSystem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.svc.GetSystemInfo())
+}
+
+func (s *Server) handleAutoStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var body struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	p, err := s.svc.SetAutoStart(body.Enabled)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
 }
 
 func (s *Server) handleToggleInterception(w http.ResponseWriter, r *http.Request) {

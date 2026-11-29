@@ -31,6 +31,7 @@ var uiAssets embed.FS
 func main() {
 	configPath := flag.String("config", defaultConfigPath(), "YAML 配置文件路径")
 	webMode := flag.Bool("web", false, "以无头 Web/CLI 模式运行（不弹出桌面窗口）")
+	minimized := flag.Bool("minimized", false, "启动时直接最小化到系统托盘（不弹出主窗口）")
 	flag.Parse()
 
 	svc, err := app.NewService(*configPath)
@@ -48,7 +49,7 @@ func main() {
 		return
 	}
 
-	runDesktop(svc, distFS)
+	runDesktop(svc, distFS, *minimized)
 }
 
 func runHeadless(svc *app.Service, distFS fs.FS) {
@@ -70,7 +71,7 @@ func runHeadless(svc *app.Service, distFS fs.FS) {
 	svc.Shutdown(ctx)
 }
 
-func runDesktop(svc *app.Service, distFS fs.FS) {
+func runDesktop(svc *app.Service, distFS fs.FS, startHidden bool) {
 	var forceQuit atomic.Bool
 	var appCtx context.Context
 	var trayIcon *tray.Tray
@@ -88,6 +89,7 @@ func runDesktop(svc *app.Service, distFS fs.FS) {
 		Height:           800,
 		MinWidth:         960,
 		MinHeight:        640,
+		StartHidden:      startHidden,
 		BackgroundColour: &options.RGBA{R: 15, G: 23, B: 42, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets: distFS,
@@ -132,6 +134,7 @@ func runDesktop(svc *app.Service, distFS fs.FS) {
 					}
 					return tray.MenuState{
 						Intercepting:  snap.Stats.Intercepting,
+						AutoStart:     svc.IsAutoStartEnabled(),
 						RoutingPreset: svc.GetRoutingPreset(),
 						V2RayRunning:  snap.V2Ray.Running,
 						V2RayNodes:    nodes,
@@ -142,10 +145,18 @@ func runDesktop(svc *app.Service, distFS fs.FS) {
 					if appCtx != nil {
 						wailsRuntime.WindowShow(appCtx)
 						wailsRuntime.WindowUnminimise(appCtx)
+						tray.ApplyWindowIcon(windowTitle)
 					}
 				},
 				OnToggleIntercept: func() {
 					_, _ = svc.ToggleInterception()
+				},
+				OnToggleAutoStart: func(currentlyEnabled bool) {
+					if p, err := svc.SetAutoStart(!currentlyEnabled); err == nil && appCtx != nil {
+						wailsRuntime.EventsEmit(appCtx, "profile:updated", p)
+					} else if err != nil {
+						svc.Hub().Log("error", "system", "切换开机自启动失败: %v", err)
+					}
 				},
 				OnSelectPreset: func(preset string) {
 					if p, err := svc.ApplyRoutingPreset(preset); err == nil && appCtx != nil {

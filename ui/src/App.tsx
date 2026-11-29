@@ -141,6 +141,7 @@ export default function App() {
       },
       (updatedProf) => {
         if (updatedProf) setProfile(normalizeProf(updatedProf));
+        api.getSystemInfo().then((v) => v && setSysInfo(v)).catch(() => {});
       }
     );
     return () => unsub();
@@ -617,6 +618,9 @@ export default function App() {
               profile={profile}
               systemInfo={sysInfo}
               onProfileChange={setProfile}
+              onRefreshSystemInfo={() => {
+                api.getSystemInfo().then((v) => v && setSysInfo(v)).catch(() => {});
+              }}
               onNotify={notify}
               onOpenBackup={() => setBackupOpen(true)}
             />

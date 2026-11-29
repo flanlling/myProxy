@@ -81,6 +81,7 @@ const (
 	menuIDV2RayStop         = 1020
 	menuIDRefreshSubs       = 1021
 	menuIDCopyTermProxy     = 1022
+	menuIDToggleAutoStart   = 1023
 	menuIDQuit              = 1099
 
 	menuIDV2RayNodeBase = 2000 // 2000..2999
@@ -149,11 +150,12 @@ type TunnelMenuItem struct {
 
 // MenuState is dynamically queried right before opening the tray context menu.
 type MenuState struct {
-	Intercepting   bool
-	RoutingPreset  string // bypass_cn | global_v2ray | rules_only | direct
-	V2RayRunning   bool
-	V2RayNodes     []NodeMenuItem
-	Tunnels        []TunnelMenuItem
+	Intercepting  bool
+	AutoStart     bool
+	RoutingPreset string // bypass_cn | global_v2ray | rules_only | direct
+	V2RayRunning  bool
+	V2RayNodes    []NodeMenuItem
+	Tunnels       []TunnelMenuItem
 }
 
 // Callbacks invoked from the Windows system tray context menu.
@@ -161,6 +163,7 @@ type Callbacks struct {
 	GetState          func() MenuState
 	OnShow            func()
 	OnToggleIntercept func()
+	OnToggleAutoStart func(currentlyEnabled bool)
 	OnSelectPreset    func(preset string)
 	OnSelectV2RayNode func(nodeID string)
 	OnStopV2Ray       func()
@@ -438,6 +441,11 @@ func (t *Tray) showContextMenu(hwnd uintptr) {
 	}
 
 	appendMenuItem(hMenu, mfSeparator, 0, "")
+	autoStartFlags := uintptr(mfString)
+	if st.AutoStart {
+		autoStartFlags |= mfChecked
+	}
+	appendMenuItem(hMenu, autoStartFlags, menuIDToggleAutoStart, "开机自动启动（静默提权）")
 	appendMenuItem(hMenu, mfString, menuIDRefreshSubs, "更新全部 V2Ray 订阅")
 	appendMenuItem(hMenu, mfString, menuIDCopyTermProxy, "复制终端代理命令至剪贴板")
 	appendMenuItem(hMenu, mfSeparator, 0, "")
@@ -535,6 +543,14 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			case cmd == menuIDV2RayStop:
 				if t.cb.OnStopV2Ray != nil {
 					go t.cb.OnStopV2Ray()
+				}
+			case cmd == menuIDToggleAutoStart:
+				if t.cb.OnToggleAutoStart != nil {
+					currently := false
+					if t.cb.GetState != nil {
+						currently = t.cb.GetState().AutoStart
+					}
+					go t.cb.OnToggleAutoStart(currently)
 				}
 			case cmd == menuIDRefreshSubs:
 				if t.cb.OnRefreshSubs != nil {

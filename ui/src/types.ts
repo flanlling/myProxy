@@ -3,11 +3,13 @@ export interface SystemInfo {
   isAdmin: boolean;
   wintunFound: boolean;
   xrayFound: boolean;
+  autoStartEnabled: boolean;
   profilePath: string;
   intercepting: boolean;
 }
 
 export interface GeneralConfig {
+  launchAtStartup: boolean;
   autoStartInterception: boolean;
   autoStartTunnels: boolean;
   routeMode: 'rules' | 'global';

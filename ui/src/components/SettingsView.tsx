@@ -7,6 +7,7 @@ interface Props {
   profile: Profile;
   systemInfo: SystemInfo | null;
   onProfileChange: (p: Profile) => void;
+  onRefreshSystemInfo: () => void;
   onNotify: (msg: string, ok?: boolean) => void;
   onOpenBackup: () => void;
 }
@@ -15,21 +16,49 @@ export const SettingsView: React.FC<Props> = ({
   profile,
   systemInfo,
   onProfileChange,
+  onRefreshSystemInfo,
   onNotify,
   onOpenBackup,
 }) => {
-  const [form, setForm] = useState<GeneralConfig>({ ...profile.general });
+  const [form, setForm] = useState<GeneralConfig>({
+    ...profile.general,
+    launchAtStartup: systemInfo?.autoStartEnabled ?? profile.general.launchAtStartup,
+  });
   const [saving, setSaving] = useState(false);
+  const [togglingAutoStart, setTogglingAutoStart] = useState(false);
 
   React.useEffect(() => {
-    setForm({ ...profile.general });
-  }, [profile.general]);
+    setForm({
+      ...profile.general,
+      launchAtStartup: systemInfo?.autoStartEnabled ?? profile.general.launchAtStartup,
+    });
+  }, [profile.general, systemInfo?.autoStartEnabled]);
+
+  const handleToggleAutoStart = async (checked: boolean) => {
+    setTogglingAutoStart(true);
+    try {
+      const next = await api.setAutoStart(checked);
+      onProfileChange(next);
+      onRefreshSystemInfo();
+      setForm((prev) => ({ ...prev, launchAtStartup: checked }));
+      onNotify(
+        checked
+          ? '已开启开机自启动（登录时自动静默提权启动至系统托盘）'
+          : '已关闭开机自启动'
+      );
+    } catch (e: any) {
+      onNotify(e.message || '切换开机自启动失败', false);
+    } finally {
+      setTogglingAutoStart(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
     try {
       const next = await api.updateGeneral(form);
       onProfileChange(next);
+      onRefreshSystemInfo();
       onNotify('全局设置已保存');
     } catch (e: any) {
       onNotify(e.message || '保存失败', false);
@@ -60,6 +89,17 @@ export const SettingsView: React.FC<Props> = ({
           <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--accent)' }}>启动与窗口行为</div>
             <div className="form-grid">
+              <label className="checkbox-row field full" style={{ flexDirection: 'row' }}>
+                <input
+                  type="checkbox"
+                  disabled={togglingAutoStart}
+                  checked={Boolean(form.launchAtStartup)}
+                  onChange={(e) => handleToggleAutoStart(e.target.checked)}
+                />
+                <span>
+                  <strong>开机自动启动</strong>（通过 Windows 计划任务免 UAC 静默启动至系统托盘，立即生效）
+                </span>
+              </label>
               <label className="checkbox-row">
                 <input
                   type="checkbox"
@@ -208,6 +248,14 @@ export const SettingsView: React.FC<Props> = ({
           >
             <div>
               当前配置文件路径：<span className="mono" style={{ color: 'var(--text-primary)' }}>{systemInfo?.profilePath || '-'}</span>
+            </div>
+            <div>
+              开机自启动状态：
+              <strong style={{ color: systemInfo?.autoStartEnabled ? '#4ade80' : 'var(--text-muted)' }}>
+                {systemInfo?.autoStartEnabled
+                  ? '已开启（Windows 计划任务 \\MyProxifier，免 UAC 静默启动）'
+                  : '未开启'}
+              </strong>
             </div>
             <div>
               管理员权限状态：

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"myproxifier/internal/autostart"
 	"myproxifier/internal/config"
 	"myproxifier/internal/dns"
 	"myproxifier/internal/interceptor"
@@ -22,7 +23,7 @@ import (
 	"myproxifier/internal/v2ray"
 )
 
-const AppVersion = "1.2.0"
+const AppVersion = "1.3.0"
 
 // ImportNodesResult summarizes how many V2Ray nodes were imported.
 type ImportNodesResult struct {
@@ -32,12 +33,13 @@ type ImportNodesResult struct {
 
 // SystemInfo summarizes runtime privileges and environment readiness.
 type SystemInfo struct {
-	Version      string `json:"version"`
-	IsAdmin      bool   `json:"isAdmin"`
-	WintunFound  bool   `json:"wintunFound"`
-	XrayFound    bool   `json:"xrayFound"`
-	ProfilePath  string `json:"profilePath"`
-	Intercepting bool   `json:"intercepting"`
+	Version          string `json:"version"`
+	IsAdmin          bool   `json:"isAdmin"`
+	WintunFound      bool   `json:"wintunFound"`
+	XrayFound        bool   `json:"xrayFound"`
+	AutoStartEnabled bool   `json:"autoStartEnabled"`
+	ProfilePath      string `json:"profilePath"`
+	Intercepting     bool   `json:"intercepting"`
 }
 
 // Service coordinates all backend subsystems and exposes methods to Wails & HTTP API.
@@ -185,13 +187,39 @@ func (s *Service) Shutdown(ctx context.Context) {
 func (s *Service) GetSystemInfo() SystemInfo {
 	p := s.store.Get()
 	return SystemInfo{
-		Version:      AppVersion,
-		IsAdmin:      interceptor.IsAdmin(),
-		WintunFound:  hasWintunDLL(),
-		XrayFound:    v2ray.FindCorePath(p.V2Ray.CorePath) != "",
-		ProfilePath:  s.store.Path(),
-		Intercepting: s.interceptor.Running(),
+		Version:          AppVersion,
+		IsAdmin:          interceptor.IsAdmin(),
+		WintunFound:      hasWintunDLL(),
+		XrayFound:        v2ray.FindCorePath(p.V2Ray.CorePath) != "",
+		AutoStartEnabled: autostart.IsEnabled(),
+		ProfilePath:      s.store.Path(),
+		Intercepting:     s.interceptor.Running(),
 	}
+}
+
+// IsAutoStartEnabled reports the live Windows Task Scheduler auto-start state.
+func (s *Service) IsAutoStartEnabled() bool {
+	return autostart.IsEnabled()
+}
+
+// SetAutoStart enables or disables launch on Windows logon via elevated Task Scheduler.
+func (s *Service) SetAutoStart(enabled bool) (config.Profile, error) {
+	if err := autostart.SetEnabled(enabled); err != nil {
+		return config.Profile{}, err
+	}
+	p, err := s.store.Update(func(prof *config.Profile) error {
+		prof.General.LaunchAtStartup = enabled
+		return nil
+	})
+	if err != nil {
+		return config.Profile{}, err
+	}
+	if enabled {
+		s.hub.Log("info", "system", "已开启开机自启动（Windows 计划任务，登录时免 UAC 静默启动至系统托盘）")
+	} else {
+		s.hub.Log("info", "system", "已关闭开机自启动")
+	}
+	return p, nil
 }
 
 // StartInterception enables Wintun transparent interception.
@@ -232,6 +260,11 @@ func (s *Service) GetProfile() config.Profile {
 
 // UpdateGeneral saves general settings and applies runtime changes.
 func (s *Service) UpdateGeneral(g config.GeneralConfig) (config.Profile, error) {
+	if g.LaunchAtStartup != autostart.IsEnabled() {
+		if err := autostart.SetEnabled(g.LaunchAtStartup); err != nil {
+			return config.Profile{}, err
+		}
+	}
 	p, err := s.store.Update(func(prof *config.Profile) error {
 		prof.General = g
 		return nil

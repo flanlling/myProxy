@@ -49,6 +49,13 @@ export const api = {
     if (isWails()) return wailsSvc()!.GetSystemInfo();
     return httpJson('/api/system');
   },
+  setAutoStart(enabled: boolean): Promise<Profile> {
+    if (isWails()) return wailsSvc()!.SetAutoStart(enabled);
+    return httpJson('/api/autostart', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    });
+  },
   toggleInterception(): Promise<{ intercepting: boolean }> {
     if (isWails()) {
       return wailsSvc()!.ToggleInterception().then((on: boolean) => ({ intercepting: on }));

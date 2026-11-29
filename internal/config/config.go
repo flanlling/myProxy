@@ -84,6 +84,7 @@ type V2RaySubscription struct {
 
 // GeneralConfig controls global interception, DNS, and UI behavior.
 type GeneralConfig struct {
+	LaunchAtStartup       bool   `yaml:"launch_at_startup" json:"launchAtStartup"`
 	AutoStartInterception bool   `yaml:"auto_start_interception" json:"autoStartInterception"`
 	AutoStartTunnels      bool   `yaml:"auto_start_tunnels" json:"autoStartTunnels"`
 	RouteMode             string `yaml:"route_mode" json:"routeMode"` // "rules" or "global"
