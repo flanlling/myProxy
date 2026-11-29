@@ -1,0 +1,13 @@
+.tools/
+/dist/
+/release/
+build/bin/
+*.exe
+*.syso
+*.log
+profile.yaml
+ui/node_modules/
+ui/dist/app.js
+ui/dist/app.css
+third_party/
+configs/profile*.yaml

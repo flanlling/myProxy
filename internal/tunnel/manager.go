@@ -1,0 +1,766 @@
+package tunnel
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"myproxifier/internal/config"
+	"myproxifier/internal/monitor"
+	"myproxifier/internal/proxy"
+)
+
+// FingerprintSaveFunc is invoked when TOFU records a new SSH host key fingerprint.
+type FingerprintSaveFunc func(tunnelID, fingerprint string)
+
+// Manager orchestrates all configured native SSH tunnels.
+type Manager struct {
+	mu          sync.RWMutex
+	tunnels     map[string]*sshTunnel
+	baseDialer  proxy.Dialer
+	hub         *monitor.Hub
+	onSaveFP    FingerprintSaveFunc
+}
+
+// NewManager creates an SSH tunnel manager.
+func NewManager(baseDialer proxy.Dialer, hub *monitor.Hub, onSaveFP FingerprintSaveFunc) *Manager {
+	if baseDialer == nil {
+		baseDialer = proxy.NewDirectDialer(15 * time.Second)
+	}
+	return &Manager{
+		tunnels:    make(map[string]*sshTunnel),
+		baseDialer: baseDialer,
+		hub:        hub,
+		onSaveFP:   onSaveFP,
+	}
+}
+
+// Sync reconciles running tunnels against the latest TunnelConfig slice.
+func (m *Manager) Sync(configs []config.TunnelConfig, autoStart bool) {
+	desired := make(map[string]config.TunnelConfig, len(configs))
+	for _, c := range configs {
+		desired[c.ID] = c
+	}
+
+	m.mu.Lock()
+	// Stop and remove deleted tunnels
+	for id, t := range m.tunnels {
+		if _, ok := desired[id]; !ok {
+			t.stop()
+			delete(m.tunnels, id)
+			if m.hub != nil {
+				m.hub.RemoveTunnelStatus(id)
+			}
+		}
+	}
+
+	// Add or update existing tunnels
+	var toStart []*sshTunnel
+	for _, cfg := range configs {
+		existing, ok := m.tunnels[cfg.ID]
+		if !ok {
+			t := newSSHTunnel(cfg, m.baseDialer, m.hub, m.onSaveFP)
+			m.tunnels[cfg.ID] = t
+			t.publishStatus()
+			if autoStart && cfg.Enabled && cfg.AutoConnect {
+				toStart = append(toStart, t)
+			}
+			continue
+		}
+
+		needRestart := existing.configChanged(cfg)
+		wasRunning := existing.isWantedRunning()
+		existing.updateConfig(cfg)
+		if needRestart && wasRunning {
+			existing.stop()
+			if cfg.Enabled {
+				toStart = append(toStart, existing)
+			}
+		} else if !cfg.Enabled && wasRunning {
+			existing.stop()
+		}
+		existing.publishStatus()
+	}
+	m.mu.Unlock()
+
+	for _, t := range toStart {
+		t.start()
+	}
+}
+
+// Start connects the specified tunnel.
+func (m *Manager) Start(id string) error {
+	m.mu.RLock()
+	t, ok := m.tunnels[id]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("未找到隧道 %q", id)
+	}
+	t.start()
+	return nil
+}
+
+// Stop disconnects the specified tunnel and stops its local SOCKS5 listener.
+func (m *Manager) Stop(id string) error {
+	m.mu.RLock()
+	t, ok := m.tunnels[id]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("未找到隧道 %q", id)
+	}
+	t.stop()
+	return nil
+}
+
+// StopAll disconnects every tunnel cleanly.
+func (m *Manager) StopAll() {
+	m.mu.RLock()
+	list := make([]*sshTunnel, 0, len(m.tunnels))
+	for _, t := range m.tunnels {
+		list = append(list, t)
+	}
+	m.mu.RUnlock()
+	for _, t := range list {
+		t.stop()
+	}
+}
+
+// DialContext opens a direct-tcpip channel to addr through the specified SSH tunnel.
+func (m *Manager) DialContext(ctx context.Context, tunnelID, network, addr string) (net.Conn, error) {
+	m.mu.RLock()
+	t, ok := m.tunnels[tunnelID]
+	m.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("SSH 隧道 %q 不存在", tunnelID)
+	}
+	return t.dialContext(ctx, network, addr)
+}
+
+// TunnelName returns the display name for a tunnel ID.
+func (m *Manager) TunnelName(id string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if t, ok := m.tunnels[id]; ok {
+		return t.getConfig().Name
+	}
+	return id
+}
+
+// TestTunnel performs a one-shot SSH handshake (+ optional target dial) to verify a config.
+func (m *Manager) TestTunnel(ctx context.Context, cfg config.TunnelConfig, targetHostPort string) proxy.CheckResult {
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	client, fp, err := dialSSH(cctx, cfg, m.baseDialer, nil)
+	if err != nil {
+		return proxy.CheckResult{
+			OK:        false,
+			LatencyMs: time.Since(start).Milliseconds(),
+			Target:    fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+			Error:     err.Error(),
+		}
+	}
+	defer client.Close()
+
+	if targetHostPort != "" {
+		conn, err := dialViaClient(cctx, client, "tcp", targetHostPort)
+		if err != nil {
+			return proxy.CheckResult{
+				OK:        false,
+				LatencyMs: time.Since(start).Milliseconds(),
+				Target:    targetHostPort,
+				Error:     fmt.Sprintf("SSH 已连通但转发 %s 失败: %v", targetHostPort, err),
+			}
+		}
+		_ = conn.Close()
+	}
+
+	latency := time.Since(start).Milliseconds()
+	return proxy.CheckResult{
+		OK:        true,
+		LatencyMs: latency,
+		Target:    fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		Message:   fmt.Sprintf("SSH 隧道验证成功 (%dms, 指纹 %s)", latency, fp),
+	}
+}
+
+type sshTunnel struct {
+	mu             sync.RWMutex
+	cfg            config.TunnelConfig
+	baseDialer     proxy.Dialer
+	hub            *monitor.Hub
+	onSaveFP       FingerprintSaveFunc
+
+	wantedRunning  bool
+	cancel         context.CancelFunc
+	client         *ssh.Client
+	socksServer    *proxy.SOCKS5Server
+
+	state          string
+	connectedAt    *time.Time
+	reconnectCount int
+	latencyMs      int64
+	fingerprint    string
+	lastError      string
+
+	activeChannels atomic.Int64
+	bytesSent      atomic.Int64
+	bytesRecv      atomic.Int64
+}
+
+func newSSHTunnel(cfg config.TunnelConfig, base proxy.Dialer, hub *monitor.Hub, onSaveFP FingerprintSaveFunc) *sshTunnel {
+	return &sshTunnel{
+		cfg:         cfg,
+		baseDialer:  base,
+		hub:         hub,
+		onSaveFP:    onSaveFP,
+		state:       "disconnected",
+		fingerprint: cfg.KnownHostFingerprint,
+	}
+}
+
+func (t *sshTunnel) getConfig() config.TunnelConfig {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.cfg
+}
+
+func (t *sshTunnel) updateConfig(cfg config.TunnelConfig) {
+	t.mu.Lock()
+	t.cfg = cfg
+	if cfg.KnownHostFingerprint != "" {
+		t.fingerprint = cfg.KnownHostFingerprint
+	}
+	t.mu.Unlock()
+}
+
+func (t *sshTunnel) configChanged(next config.TunnelConfig) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	c := t.cfg
+	return c.Host != next.Host ||
+		c.Port != next.Port ||
+		c.Username != next.Username ||
+		c.AuthType != next.AuthType ||
+		c.PrivateKeyPath != next.PrivateKeyPath ||
+		c.Passphrase != next.Passphrase ||
+		c.Password != next.Password ||
+		c.ExposeLocalSocks != next.ExposeLocalSocks ||
+		c.LocalSocksAddr != next.LocalSocksAddr ||
+		c.KeepaliveInterval != next.KeepaliveInterval ||
+		c.HostKeyPolicy != next.HostKeyPolicy
+}
+
+func (t *sshTunnel) isWantedRunning() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.wantedRunning
+}
+
+func (t *sshTunnel) start() {
+	t.mu.Lock()
+	if t.wantedRunning {
+		t.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.wantedRunning = true
+	t.cancel = cancel
+	t.reconnectCount = 0
+	t.lastError = ""
+	t.state = "connecting"
+	cfg := t.cfg
+	t.mu.Unlock()
+
+	t.publishStatus()
+	t.log("info", "正在连接 SSH 隧道 [%s] (%s@%s:%d)...", cfg.Name, cfg.Username, cfg.Host, cfg.Port)
+	go t.runLoop(ctx)
+}
+
+func (t *sshTunnel) stop() {
+	t.mu.Lock()
+	wasRunning := t.wantedRunning
+	t.wantedRunning = false
+	cancel := t.cancel
+	t.cancel = nil
+	client := t.client
+	t.client = nil
+	socks := t.socksServer
+	t.socksServer = nil
+	t.state = "disconnected"
+	t.connectedAt = nil
+	t.lastError = ""
+	name := t.cfg.Name
+	t.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if socks != nil {
+		_ = socks.Close()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+	t.publishStatus()
+	if wasRunning {
+		t.log("info", "SSH 隧道 [%s] 已断开", name)
+	}
+}
+
+func (t *sshTunnel) runLoop(ctx context.Context) {
+	backoff := 0 * time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		cfg := t.getConfig()
+
+		if backoff > 0 {
+			t.mu.Lock()
+			t.state = "reconnecting"
+			t.reconnectCount++
+			attempt := t.reconnectCount
+			t.mu.Unlock()
+			t.publishStatus()
+			t.log("warn", "SSH 隧道 [%s] 将在 %s 后进行第 %d 次重连...", cfg.Name, backoff, attempt)
+
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+		}
+
+		t.mu.Lock()
+		t.state = "connecting"
+		t.mu.Unlock()
+		t.publishStatus()
+
+		start := time.Now()
+		client, fp, err := dialSSH(ctx, cfg, t.baseDialer, func(newFP string) {
+			t.mu.Lock()
+			t.cfg.KnownHostFingerprint = newFP
+			t.fingerprint = newFP
+			t.mu.Unlock()
+			if t.onSaveFP != nil {
+				t.onSaveFP(cfg.ID, newFP)
+			}
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			t.mu.Lock()
+			t.state = "error"
+			t.lastError = err.Error()
+			t.connectedAt = nil
+			t.mu.Unlock()
+			t.publishStatus()
+			t.log("error", "SSH 隧道 [%s] 连接失败: %v", cfg.Name, err)
+
+			if !cfg.AutoReconnect {
+				t.mu.Lock()
+				t.wantedRunning = false
+				t.mu.Unlock()
+				return
+			}
+			backoff = nextBackoff(backoff, time.Duration(cfg.ReconnectDelaySec)*time.Second)
+			continue
+		}
+
+		// Connected! Start optional local SOCKS5 listener if enabled.
+		now := time.Now()
+		latency := time.Since(start).Milliseconds()
+		var localSocks *proxy.SOCKS5Server
+		var boundAddr string
+		if cfg.ExposeLocalSocks && cfg.LocalSocksAddr != "" {
+			srv := &proxy.SOCKS5Server{
+				ListenAddr: cfg.LocalSocksAddr,
+				Dial: func(dctx context.Context, network, addr string) (net.Conn, error) {
+					return t.dialContext(dctx, network, addr)
+				},
+				OnTraffic: func(sent, recv int64) {
+					if t.hub != nil {
+						t.hub.AddGlobalTraffic(sent, recv)
+					}
+				},
+			}
+			if addr, lerr := srv.Start(); lerr != nil {
+				t.log("warn", "SSH 隧道 [%s] 启动本地 SOCKS5 监听 %s 失败: %v", cfg.Name, cfg.LocalSocksAddr, lerr)
+			} else {
+				localSocks = srv
+				boundAddr = addr
+			}
+		}
+
+		t.mu.Lock()
+		if ctx.Err() != nil {
+			t.mu.Unlock()
+			if localSocks != nil {
+				_ = localSocks.Close()
+			}
+			_ = client.Close()
+			return
+		}
+		t.client = client
+		t.socksServer = localSocks
+		t.state = "connected"
+		t.connectedAt = &now
+		t.latencyMs = latency
+		t.fingerprint = fp
+		t.lastError = ""
+		t.mu.Unlock()
+		backoff = 0
+		t.publishStatus()
+
+		if boundAddr != "" {
+			t.log("info", "SSH 隧道 [%s] 已连接 (%dms)，本地 SOCKS5 监听: %s", cfg.Name, latency, boundAddr)
+		} else {
+			t.log("info", "SSH 隧道 [%s] 已连接 (%dms，内置直连通道就绪)", cfg.Name, latency)
+		}
+
+		// Run keepalive + wait until disconnection
+		reason := t.watchConnection(ctx, client, cfg)
+
+		// Clean up broken client & local listener before reconnecting
+		t.mu.Lock()
+		if t.client == client {
+			t.client = nil
+		}
+		if t.socksServer == localSocks {
+			t.socksServer = nil
+		}
+		t.connectedAt = nil
+		t.mu.Unlock()
+		if localSocks != nil {
+			_ = localSocks.Close()
+		}
+		_ = client.Close()
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		t.mu.Lock()
+		t.state = "error"
+		t.lastError = reason
+		t.mu.Unlock()
+		t.publishStatus()
+		t.log("warn", "SSH 隧道 [%s] 连接中断: %s", cfg.Name, reason)
+
+		if !cfg.AutoReconnect {
+			t.mu.Lock()
+			t.wantedRunning = false
+			t.mu.Unlock()
+			return
+		}
+		backoff = time.Duration(cfg.ReconnectDelaySec) * time.Second
+	}
+}
+
+func (t *sshTunnel) watchConnection(ctx context.Context, client *ssh.Client, cfg config.TunnelConfig) string {
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- client.Wait()
+	}()
+
+	interval := time.Duration(cfg.KeepaliveInterval) * time.Second
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	maxMissed := cfg.KeepaliveMaxMissed
+	if maxMissed <= 0 {
+		maxMissed = 3
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	missed := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return "用户主动停止"
+		case err := <-waitCh:
+			if err == nil {
+				return "远端关闭了 SSH 会话"
+			}
+			return err.Error()
+		case <-ticker.C:
+			probeDone := make(chan error, 1)
+			go func() {
+				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+				probeDone <- err
+			}()
+
+			select {
+			case <-ctx.Done():
+				return "用户主动停止"
+			case err := <-waitCh:
+				if err == nil {
+					return "远端关闭了 SSH 会话"
+				}
+				return err.Error()
+			case err := <-probeDone:
+				if err != nil {
+					missed++
+					if missed >= maxMissed {
+						return fmt.Sprintf("连续 %d 次心跳超时/失败: %v", missed, err)
+					}
+				} else {
+					missed = 0
+				}
+			case <-time.After(15 * time.Second):
+				missed++
+				if missed >= maxMissed {
+					return fmt.Sprintf("连续 %d 次心跳无响应", missed)
+				}
+			}
+		}
+	}
+}
+
+func (t *sshTunnel) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	t.mu.RLock()
+	client := t.client
+	name := t.cfg.Name
+	t.mu.RUnlock()
+	if client == nil {
+		return nil, fmt.Errorf("SSH 隧道 [%s] 未连接", name)
+	}
+	conn, err := dialViaClient(ctx, client, network, addr)
+	if err != nil {
+		return nil, fmt.Errorf("SSH 隧道 [%s] 转发 %s 失败: %w", name, addr, err)
+	}
+	t.activeChannels.Add(1)
+	return &countedTunnelConn{Conn: conn, tunnel: t}, nil
+}
+
+func (t *sshTunnel) publishStatus() {
+	if t.hub == nil {
+		return
+	}
+	t.mu.RLock()
+	var socksAddr string
+	if t.socksServer != nil {
+		socksAddr = t.socksServer.Addr()
+	} else if t.cfg.ExposeLocalSocks {
+		socksAddr = t.cfg.LocalSocksAddr
+	}
+	var connAt *time.Time
+	if t.connectedAt != nil {
+		cp := *t.connectedAt
+		connAt = &cp
+	}
+	st := monitor.TunnelStatus{
+		ID:             t.cfg.ID,
+		Name:           t.cfg.Name,
+		Host:           t.cfg.Host,
+		Port:           t.cfg.Port,
+		Username:       t.cfg.Username,
+		State:          t.state,
+		LocalSocksAddr: socksAddr,
+		ConnectedAt:    connAt,
+		ReconnectCount: t.reconnectCount,
+		ActiveChannels: t.activeChannels.Load(),
+		BytesSent:      t.bytesSent.Load(),
+		BytesRecv:      t.bytesRecv.Load(),
+		LatencyMs:      t.latencyMs,
+		Fingerprint:    t.fingerprint,
+		LastError:      t.lastError,
+	}
+	t.mu.RUnlock()
+	t.hub.SetTunnelStatus(st)
+}
+
+func (t *sshTunnel) log(level, format string, args ...interface{}) {
+	if t.hub != nil {
+		t.hub.Log(level, "tunnel", format, args...)
+	}
+}
+
+type countedTunnelConn struct {
+	net.Conn
+	tunnel *sshTunnel
+	closed atomic.Bool
+}
+
+func (c *countedTunnelConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.tunnel.bytesRecv.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countedTunnelConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.tunnel.bytesSent.Add(int64(n))
+	}
+	return n, err
+}
+
+func (c *countedTunnelConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		c.tunnel.activeChannels.Add(-1)
+		c.tunnel.publishStatus()
+	}
+	return c.Conn.Close()
+}
+
+func nextBackoff(cur, initial time.Duration) time.Duration {
+	if initial <= 0 {
+		initial = 5 * time.Second
+	}
+	if cur <= 0 {
+		return initial
+	}
+	next := cur * 2
+	if next > 60*time.Second {
+		return 60 * time.Second
+	}
+	return next
+}
+
+func dialSSH(ctx context.Context, cfg config.TunnelConfig, base proxy.Dialer, onTOFU func(fp string)) (*ssh.Client, string, error) {
+	if strings.TrimSpace(cfg.Host) == "" {
+		return nil, "", errors.New("SSH 主机地址不能为空")
+	}
+	if strings.TrimSpace(cfg.Username) == "" {
+		return nil, "", errors.New("SSH 用户名不能为空")
+	}
+	authMethods, err := buildAuthMethods(cfg)
+	if err != nil {
+		return nil, "", err
+	}
+
+	var negotiatedFP string
+	hostKeyCb := func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		fp := ssh.FingerprintSHA256(key)
+		negotiatedFP = fp
+		switch cfg.HostKeyPolicy {
+		case config.HostKeyPolicyInsecure:
+			return nil
+		case config.HostKeyPolicyStrict:
+			if cfg.KnownHostFingerprint == "" {
+				return fmt.Errorf("严格校验模式下未配置主机指纹 (服务器指纹: %s)", fp)
+			}
+			if cfg.KnownHostFingerprint != fp {
+				return fmt.Errorf("SSH 主机指纹不匹配! 期望 %s, 实际 %s", cfg.KnownHostFingerprint, fp)
+			}
+			return nil
+		default: // TOFU
+			if cfg.KnownHostFingerprint == "" {
+				if onTOFU != nil {
+					onTOFU(fp)
+				}
+				return nil
+			}
+			if cfg.KnownHostFingerprint != fp {
+				return fmt.Errorf("SSH 主机指纹已变更 (疑似中间人或服务器重装)! 记录 %s, 当前 %s", cfg.KnownHostFingerprint, fp)
+			}
+			return nil
+		}
+	}
+
+	sshCfg := &ssh.ClientConfig{
+		User:            cfg.Username,
+		Auth:            authMethods,
+		HostKeyCallback: hostKeyCb,
+		Timeout:         15 * time.Second,
+	}
+
+	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	rawConn, err := base.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, "", fmt.Errorf("连接 %s 失败: %w", addr, err)
+	}
+
+	// Respect ctx cancellation during SSH handshake
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = rawConn.Close()
+		case <-done:
+		}
+	}()
+
+	_ = rawConn.SetDeadline(time.Now().Add(15 * time.Second))
+	c, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
+	close(done)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, "", fmt.Errorf("SSH 握手/认证失败: %w", err)
+	}
+	_ = rawConn.SetDeadline(time.Time{})
+
+	return ssh.NewClient(c, chans, reqs), negotiatedFP, nil
+}
+
+func buildAuthMethods(cfg config.TunnelConfig) ([]ssh.AuthMethod, error) {
+	var methods []ssh.AuthMethod
+	if cfg.AuthType == config.AuthTypeKey || cfg.PrivateKeyPath != "" {
+		if cfg.PrivateKeyPath == "" {
+			return nil, errors.New("私钥认证模式下未指定私钥文件路径")
+		}
+		keyBytes, err := os.ReadFile(cfg.PrivateKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("读取私钥文件 %q 失败: %w", cfg.PrivateKeyPath, err)
+		}
+		var signer ssh.Signer
+		if cfg.Passphrase != "" {
+			signer, err = ssh.ParsePrivateKeyWithPassphrase(keyBytes, []byte(cfg.Passphrase))
+		} else {
+			signer, err = ssh.ParsePrivateKey(keyBytes)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("解析私钥失败: %w", err)
+		}
+		methods = append(methods, ssh.PublicKeys(signer))
+	}
+	if cfg.Password != "" {
+		methods = append(methods, ssh.Password(cfg.Password))
+	}
+	if len(methods) == 0 {
+		return nil, errors.New("请配置私钥文件或密码进行 SSH 认证")
+	}
+	return methods, nil
+}
+
+func dialViaClient(ctx context.Context, client *ssh.Client, network, addr string) (net.Conn, error) {
+	type res struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		conn, err := client.Dial(network, addr)
+		ch <- res{conn: conn, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		go func() {
+			r := <-ch
+			if r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	case r := <-ch:
+		return r.conn, r.err
+	}
+}
