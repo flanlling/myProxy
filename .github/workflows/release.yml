@@ -5,6 +5,12 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release 版本号标签（例如 v1.1.0，留空则仅上传构建产物 Artifact 不创建 Release）'
+        required: false
+        default: 'v1.1.0'
+        type: string
 
 permissions:
   contents: write
@@ -16,10 +22,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF_NAME
+          } elseif ("${{ inputs.tag }}" -ne "") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = "v1.1.0"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved release tag: $tag"
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: 'go.mod'
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -58,7 +78,7 @@ jobs:
       - name: Build MyProxifier.exe & Package Release ZIP
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "v1.1.0" }
+          $tag = "${{ steps.meta.outputs.tag }}"
           Copy-Item build/windows/rsrc_windows_amd64.syso rsrc_windows_amd64.syso -Force
           $env:CGO_ENABLED = "0"
           New-Item -ItemType Directory -Force -Path dist, release | Out-Null
@@ -80,10 +100,20 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
           "$hash  MyProxifier-$tag-windows-amd64.zip" | Out-File -Encoding ascii "release/SHA256SUMS.txt"
 
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MyProxifier-${{ steps.meta.outputs.tag }}-windows-amd64
+          path: |
+            release/*.zip
+            release/SHA256SUMS.txt
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: MyProxifier ${{ steps.meta.outputs.tag }}
           files: |
             release/*.zip
             release/SHA256SUMS.txt
