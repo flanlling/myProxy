@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
-import { Download, Save, Settings, Upload } from 'lucide-react';
-import { api } from '../api';
-import type { GeneralConfig, Profile, SystemInfo } from '../types';
+import { CloudDownload, Database, Download, RefreshCw, Save, Settings, Upload } from 'lucide-react';
+import { api, formatBytes } from '../api';
+import type { GeneralConfig, Profile, SystemInfo, UpdateInfo, UpdateProgress } from '../types';
 
 interface Props {
   profile: Profile;
   systemInfo: SystemInfo | null;
+  availableUpdate: UpdateInfo | null;
+  updateProgress: UpdateProgress | null;
+  onUpdateInfoChange: (info: UpdateInfo | null) => void;
   onProfileChange: (p: Profile) => void;
   onRefreshSystemInfo: () => void;
   onNotify: (msg: string, ok?: boolean) => void;
@@ -15,6 +18,9 @@ interface Props {
 export const SettingsView: React.FC<Props> = ({
   profile,
   systemInfo,
+  availableUpdate,
+  updateProgress,
+  onUpdateInfoChange,
   onProfileChange,
   onRefreshSystemInfo,
   onNotify,
@@ -26,6 +32,10 @@ export const SettingsView: React.FC<Props> = ({
   });
   const [saving, setSaving] = useState(false);
   const [togglingAutoStart, setTogglingAutoStart] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [updatingGeo, setUpdatingGeo] = useState(false);
+  const [reloadingProfile, setReloadingProfile] = useState(false);
 
   React.useEffect(() => {
     setForm({
@@ -33,6 +43,61 @@ export const SettingsView: React.FC<Props> = ({
       launchAtStartup: systemInfo?.autoStartEnabled ?? profile.general.launchAtStartup,
     });
   }, [profile.general, systemInfo?.autoStartEnabled]);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const info = await api.checkForUpdates();
+      onUpdateInfoChange(info);
+      if (info.hasUpdate) {
+        onNotify(`发现新版本 ${info.latestVersion}（当前 ${info.currentVersion}）`);
+      } else {
+        onNotify(`当前已是最新版本 (${info.currentVersion})`);
+      }
+    } catch (e: any) {
+      onNotify(e.message || '检查更新失败', false);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    if (!availableUpdate) return;
+    setApplyingUpdate(true);
+    try {
+      await api.applyAppUpdate(availableUpdate);
+      onNotify(`正在热更新至 ${availableUpdate.latestVersion}，即将自动重启...`);
+    } catch (e: any) {
+      onNotify(e.message || '热更新失败', false);
+      setApplyingUpdate(false);
+    }
+  };
+
+  const handleUpdateGeo = async () => {
+    setUpdatingGeo(true);
+    try {
+      const res = await api.updateGeoData();
+      onNotify(res.message);
+    } catch (e: any) {
+      onNotify(e.message || '规则库热更新失败', false);
+    } finally {
+      setUpdatingGeo(false);
+    }
+  };
+
+  const handleReloadProfile = async () => {
+    setReloadingProfile(true);
+    try {
+      const next = await api.reloadProfileFromDisk();
+      onProfileChange(next);
+      onRefreshSystemInfo();
+      onNotify('已从磁盘热重载 profile.yaml 并应用最新配置');
+    } catch (e: any) {
+      onNotify(e.message || '重载配置失败', false);
+    } finally {
+      setReloadingProfile(false);
+    }
+  };
 
   const handleToggleAutoStart = async (checked: boolean) => {
     setTogglingAutoStart(true);
@@ -132,6 +197,106 @@ export const SettingsView: React.FC<Props> = ({
                 />
                 自动绕过局域网与回环地址
               </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.hotReloadConfig)}
+                  onChange={(e) => setForm({ ...form, hotReloadConfig: e.target.checked })}
+                />
+                监听 profile.yaml 外部修改自动热重载（零重启生效）
+              </label>
+              <label className="checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.autoCheckUpdate)}
+                  onChange={(e) => setForm({ ...form, autoCheckUpdate: e.target.checked })}
+                />
+                启动后静默检查 GitHub Releases 新版本
+              </label>
+            </div>
+          </section>
+
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--accent)' }}>
+              热更新与规则库在线更新
+            </div>
+            <div
+              style={{
+                background: '#0f172a',
+                border: '1px solid var(--border)',
+                borderRadius: 8,
+                padding: 12,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                <div style={{ fontSize: 12.5 }}>
+                  当前版本：<strong className="mono">v{systemInfo?.version || '-'}</strong>
+                  {availableUpdate && (
+                    <span style={{ marginLeft: 10, color: availableUpdate.hasUpdate ? '#38bdf8' : '#4ade80' }}>
+                      {availableUpdate.hasUpdate
+                        ? `发现新版本 ${availableUpdate.latestVersion}${availableUpdate.assetSize ? ` (${formatBytes(availableUpdate.assetSize)})` : ''}`
+                        : `已是最新 (${availableUpdate.latestVersion})`}
+                    </span>
+                  )}
+                </div>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button className="btn sm" disabled={checkingUpdate || applyingUpdate} onClick={handleCheckUpdate}>
+                    <RefreshCw size={13} /> {checkingUpdate ? '检查中...' : '检查软件更新'}
+                  </button>
+                  {availableUpdate?.hasUpdate && availableUpdate.downloadUrl && (
+                    <button className="btn sm primary" disabled={applyingUpdate} onClick={handleApplyUpdate}>
+                      <CloudDownload size={13} /> {applyingUpdate ? '更新中...' : `一键热更新至 ${availableUpdate.latestVersion}`}
+                    </button>
+                  )}
+                  <button className="btn sm" disabled={updatingGeo} onClick={handleUpdateGeo} title="在线下载最新 geoip.dat / geosite.dat 并热重载 Xray，不断开 SSH 隧道">
+                    <Database size={13} /> {updatingGeo ? '更新规则库中...' : '热更新 GeoIP / GeoSite'}
+                  </button>
+                  <button className="btn sm" disabled={reloadingProfile} onClick={handleReloadProfile} title="立即从磁盘重新读取 profile.yaml 并热生效">
+                    <RefreshCw size={13} /> {reloadingProfile ? '重载中...' : '热重载配置'}
+                  </button>
+                </div>
+              </div>
+
+              {updateProgress && updateProgress.stage !== 'error' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                    <span>{updateProgress.message}</span>
+                    <span className="mono">{updateProgress.percent}%</span>
+                  </div>
+                  <div style={{ height: 6, background: '#1e293b', borderRadius: 4, overflow: 'hidden' }}>
+                    <div
+                      style={{
+                        width: `${Math.min(100, Math.max(0, updateProgress.percent))}%`,
+                        height: '100%',
+                        background: 'var(--accent)',
+                        transition: 'width 0.2s ease',
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {availableUpdate?.hasUpdate && availableUpdate.releaseNotes && (
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 11.5,
+                    color: 'var(--text-secondary)',
+                    background: 'var(--bg-base)',
+                    border: '1px solid var(--border)',
+                    borderRadius: 6,
+                    padding: '8px 10px',
+                    maxHeight: 110,
+                    overflowY: 'auto',
+                    whiteSpace: 'pre-wrap',
+                  }}
+                >
+                  {availableUpdate.releaseNotes}
+                </div>
+              )}
             </div>
           </section>
 

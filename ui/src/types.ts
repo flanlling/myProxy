@@ -10,6 +10,8 @@ export interface SystemInfo {
 
 export interface GeneralConfig {
   launchAtStartup: boolean;
+  hotReloadConfig: boolean;
+  autoCheckUpdate: boolean;
   autoStartInterception: boolean;
   autoStartTunnels: boolean;
   routeMode: 'rules' | 'global';
@@ -227,4 +229,35 @@ export interface Snapshot {
   connections: ConnectionInfo[];
   tunnels: TunnelStatus[];
   v2ray: V2RayStatus;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  downloadUrl: string;
+  assetName: string;
+  assetSize: number;
+  sha256Url?: string;
+  htmlUrl: string;
+}
+
+export interface UpdateProgress {
+  stage: 'checking' | 'downloading' | 'verifying' | 'extracting' | 'applying' | 'done' | 'error';
+  percent: number;
+  downloaded: number;
+  total: number;
+  message: string;
+}
+
+export interface GeoUpdateResult {
+  geoIpPath: string;
+  geoIpSize: number;
+  geoSitePath: string;
+  geoSiteSize: number;
+  reloaded: boolean;
+  message: string;
 }

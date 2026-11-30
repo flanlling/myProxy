@@ -82,6 +82,7 @@ const (
 	menuIDRefreshSubs       = 1021
 	menuIDCopyTermProxy     = 1022
 	menuIDToggleAutoStart   = 1023
+	menuIDCheckUpdate       = 1024
 	menuIDQuit              = 1099
 
 	menuIDV2RayNodeBase = 2000 // 2000..2999
@@ -169,6 +170,7 @@ type Callbacks struct {
 	OnStopV2Ray       func()
 	OnToggleTunnel    func(tunnelID string, currentlyConnected bool)
 	OnRefreshSubs     func()
+	OnCheckUpdate     func()
 	GetTermProxyCmd   func() string
 	OnQuit            func()
 }
@@ -446,6 +448,7 @@ func (t *Tray) showContextMenu(hwnd uintptr) {
 		autoStartFlags |= mfChecked
 	}
 	appendMenuItem(hMenu, autoStartFlags, menuIDToggleAutoStart, "开机自动启动（静默提权）")
+	appendMenuItem(hMenu, mfString, menuIDCheckUpdate, "检查软件更新")
 	appendMenuItem(hMenu, mfString, menuIDRefreshSubs, "更新全部 V2Ray 订阅")
 	appendMenuItem(hMenu, mfString, menuIDCopyTermProxy, "复制终端代理命令至剪贴板")
 	appendMenuItem(hMenu, mfSeparator, 0, "")
@@ -551,6 +554,10 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 						currently = t.cb.GetState().AutoStart
 					}
 					go t.cb.OnToggleAutoStart(currently)
+				}
+			case cmd == menuIDCheckUpdate:
+				if t.cb.OnCheckUpdate != nil {
+					go t.cb.OnCheckUpdate()
 				}
 			case cmd == menuIDRefreshSubs:
 				if t.cb.OnRefreshSubs != nil {

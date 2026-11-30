@@ -12,6 +12,7 @@ import (
 
 	"myproxifier/internal/app"
 	"myproxifier/internal/config"
+	"myproxifier/internal/updater"
 )
 
 // Server exposes the Service over HTTP JSON + WebSocket (and optionally serves embedded UI assets)
@@ -38,6 +39,10 @@ func NewServer(addr string, svc *app.Service, staticAssets fs.FS) *Server {
 	mux.HandleFunc("/api/profile", s.handleProfile)
 	mux.HandleFunc("/api/profile/export", s.handleExportProfile)
 	mux.HandleFunc("/api/profile/import", s.handleImportProfile)
+	mux.HandleFunc("/api/profile/reload", s.handleReloadProfile)
+	mux.HandleFunc("/api/update/check", s.handleCheckUpdate)
+	mux.HandleFunc("/api/update/apply", s.handleApplyUpdate)
+	mux.HandleFunc("/api/update/geo", s.handleUpdateGeo)
 	mux.HandleFunc("/api/general", s.handleGeneral)
 	mux.HandleFunc("/api/proxies", s.handleProxies)
 	mux.HandleFunc("/api/proxies/test", s.handleTestProxy)
@@ -128,6 +133,55 @@ func (s *Server) handleToggleInterception(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.svc.GetProfile())
+}
+
+func (s *Server) handleReloadProfile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	p, err := s.svc.ReloadProfileFromDisk()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	info, err := s.svc.CheckForUpdates()
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *Server) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var info updater.UpdateInfo
+	_ = json.NewDecoder(r.Body).Decode(&info)
+	if err := s.svc.ApplyAppUpdate(info); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleUpdateGeo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	res, err := s.svc.UpdateGeoData()
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleExportProfile(w http.ResponseWriter, r *http.Request) {

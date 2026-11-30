@@ -29,6 +29,8 @@ import type {
   RuleConfig,
   Snapshot,
   SystemInfo,
+  UpdateInfo,
+  UpdateProgress,
 } from './types';
 
 type Tab = 'monitor' | 'v2ray' | 'tunnels' | 'proxies' | 'rules' | 'settings';
@@ -65,6 +67,8 @@ export default function App() {
   const [togglingIntercept, setTogglingIntercept] = useState(false);
   const [ruleDraft, setRuleDraft] = useState<RuleConfig | null>(null);
   const [backupOpen, setBackupOpen] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
@@ -142,6 +146,17 @@ export default function App() {
       (updatedProf) => {
         if (updatedProf) setProfile(normalizeProf(updatedProf));
         api.getSystemInfo().then((v) => v && setSysInfo(v)).catch(() => {});
+      },
+      (updInfo) => {
+        if (updInfo) {
+          setAvailableUpdate(updInfo);
+          if (updInfo.hasUpdate) {
+            notify(`发现新版本 ${updInfo.latestVersion}，可在「全局设置」一键热更新`);
+          }
+        }
+      },
+      (prog) => {
+        if (prog) setUpdateProgress(prog);
       }
     );
     return () => unsub();
@@ -254,6 +269,16 @@ export default function App() {
                 <span className={`badge ${sysInfo.isAdmin ? 'green' : 'amber'}`}>
                   {sysInfo.isAdmin ? '管理员' : '普通权限'}
                 </span>
+              )}
+              {availableUpdate?.hasUpdate && (
+                <button
+                  className="badge blue"
+                  style={{ cursor: 'pointer', border: '1px solid rgba(56, 189, 248, 0.45)' }}
+                  onClick={() => setTab('settings')}
+                  title={`点击前往一键热更新至 ${availableUpdate.latestVersion}`}
+                >
+                  ↑ {availableUpdate.latestVersion}
+                </button>
               )}
             </div>
           </div>
@@ -617,6 +642,9 @@ export default function App() {
             <SettingsView
               profile={profile}
               systemInfo={sysInfo}
+              availableUpdate={availableUpdate}
+              updateProgress={updateProgress}
+              onUpdateInfoChange={setAvailableUpdate}
               onProfileChange={setProfile}
               onRefreshSystemInfo={() => {
                 api.getSystemInfo().then((v) => v && setSysInfo(v)).catch(() => {});

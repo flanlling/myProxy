@@ -1,10 +1,12 @@
 package config
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
@@ -12,9 +14,10 @@ import (
 
 // Store manages thread-safe loading and persistence of Profile with DPAPI secret encryption.
 type Store struct {
-	mu      sync.RWMutex
-	path    string
-	profile Profile
+	mu       sync.RWMutex
+	path     string
+	profile  Profile
+	lastHash [32]byte
 }
 
 // NewStore creates a Store backed by path. If the file does not exist, a default profile is created.
@@ -48,29 +51,71 @@ func (s *Store) Load() error {
 	if err != nil {
 		return err
 	}
-	var p Profile
-	if err := yaml.Unmarshal(data, &p); err != nil {
-		return fmt.Errorf("parse profile yaml: %w", err)
-	}
-	if err := decryptProfileSecrets(&p); err != nil {
+	p, err := parseProfileBytes(data)
+	if err != nil {
 		return err
 	}
-	p.Normalize()
+	sum := sha256.Sum256(data)
 
 	s.mu.Lock()
 	s.profile = p
+	s.lastHash = sum
 	s.mu.Unlock()
 	return nil
 }
 
-// Save encrypts secrets and atomically writes the profile to disk.
-func (s *Store) Save() error {
+// ReloadIfChanged re-reads profile.yaml only when its content hash differs from the last
+// hash loaded or saved by Store (prevents redundant reloads after internal saves).
+func (s *Store) ReloadIfChanged() (Profile, bool, error) {
 	s.mu.RLock()
-	cp := s.profile.Clone()
 	path := s.path
+	prevHash := s.lastHash
 	s.mu.RUnlock()
 
-	return writeProfileToFile(path, cp, true)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Profile{}, false, err
+	}
+	sum := sha256.Sum256(data)
+	if sum == prevHash {
+		return Profile{}, false, nil
+	}
+	p, err := parseProfileBytes(data)
+	if err != nil {
+		return Profile{}, false, err
+	}
+
+	s.mu.Lock()
+	if s.lastHash != prevHash {
+		// Another internal write happened concurrently; let the next tick re-check.
+		s.mu.Unlock()
+		return Profile{}, false, nil
+	}
+	s.profile = p
+	s.lastHash = sum
+	cp := s.profile.Clone()
+	s.mu.Unlock()
+	return cp, true, nil
+}
+
+// ForceReload always re-reads profile.yaml from disk and updates in-memory state.
+func (s *Store) ForceReload() (Profile, error) {
+	if err := s.Load(); err != nil {
+		return Profile{}, err
+	}
+	return s.Get(), nil
+}
+
+// Save encrypts secrets and atomically writes the profile to disk.
+func (s *Store) Save() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sum, err := writeProfileToFile(s.path, s.profile.Clone(), true)
+	if err != nil {
+		return err
+	}
+	s.lastHash = sum
+	return nil
 }
 
 // Get returns a deep copy of the current in-memory profile.
@@ -83,12 +128,14 @@ func (s *Store) Get() Profile {
 // Replace replaces the current profile, normalizes it, and saves to disk.
 func (s *Store) Replace(p Profile) (Profile, error) {
 	p.Normalize()
-	if err := writeProfileToFile(s.path, p.Clone(), true); err != nil {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sum, err := writeProfileToFile(s.path, p.Clone(), true)
+	if err != nil {
 		return Profile{}, err
 	}
-	s.mu.Lock()
 	s.profile = p
-	s.mu.Unlock()
+	s.lastHash = sum
 	return p.Clone(), nil
 }
 
@@ -101,11 +148,13 @@ func (s *Store) Update(fn func(p *Profile) error) (Profile, error) {
 		return Profile{}, err
 	}
 	cp.Normalize()
-	if err := writeProfileToFile(s.path, cp.Clone(), true); err != nil {
+	sum, err := writeProfileToFile(s.path, cp.Clone(), true)
+	if err != nil {
 		s.mu.Unlock()
 		return Profile{}, err
 	}
 	s.profile = cp
+	s.lastHash = sum
 	s.mu.Unlock()
 	return cp.Clone(), nil
 }
@@ -142,28 +191,49 @@ func (s *Store) ImportYAML(data []byte) (Profile, error) {
 	return s.Replace(p)
 }
 
-func writeProfileToFile(path string, p Profile, encrypt bool) error {
+func parseProfileBytes(data []byte) (Profile, error) {
+	var p Profile
+	if err := yaml.Unmarshal(data, &p); err != nil {
+		return Profile{}, fmt.Errorf("parse profile yaml: %w", err)
+	}
+	// Preserve sensible true defaults when upgrading from older profile.yaml files missing these keys.
+	rawText := string(data)
+	if !strings.Contains(rawText, "hot_reload_config:") {
+		p.General.HotReloadConfig = true
+	}
+	if !strings.Contains(rawText, "auto_check_update:") {
+		p.General.AutoCheckUpdate = true
+	}
+	if err := decryptProfileSecrets(&p); err != nil {
+		return Profile{}, err
+	}
+	p.Normalize()
+	return p, nil
+}
+
+func writeProfileToFile(path string, p Profile, encrypt bool) ([32]byte, error) {
+	var zero [32]byte
 	if encrypt {
 		if err := encryptProfileSecrets(&p); err != nil {
-			return err
+			return zero, err
 		}
 	}
 	data, err := yaml.Marshal(&p)
 	if err != nil {
-		return fmt.Errorf("marshal profile yaml: %w", err)
+		return zero, fmt.Errorf("marshal profile yaml: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
+		return zero, fmt.Errorf("create config directory: %w", err)
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return fmt.Errorf("write temp profile: %w", err)
+		return zero, fmt.Errorf("write temp profile: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("commit profile: %w", err)
+		return zero, fmt.Errorf("commit profile: %w", err)
 	}
-	return nil
+	return sha256.Sum256(data), nil
 }
 
 func encryptProfileSecrets(p *Profile) error {

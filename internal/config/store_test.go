@@ -124,3 +124,50 @@ func TestStoreLocalForwardsPersistenceAndClone(t *testing.T) {
 		t.Fatalf("expected non-null localForwards JSON array, got: %s", string(b))
 	}
 }
+
+func TestStoreReloadIfChanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profile.yaml")
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+
+	// Immediately after creation, ReloadIfChanged should report no external change
+	if _, changed, err := store.ReloadIfChanged(); err != nil || changed {
+		t.Fatalf("expected no change right after init, got changed=%v err=%v", changed, err)
+	}
+
+	// Internal Update should not trigger ReloadIfChanged
+	if _, err := store.Update(func(p *Profile) error {
+		p.General.LogLevel = "debug"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := store.ReloadIfChanged(); err != nil || changed {
+		t.Fatalf("expected no change after internal Update, got changed=%v err=%v", changed, err)
+	}
+
+	// Simulate external file edit on disk
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(raw), "log_level: debug", "log_level: warn", 1)
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, changed, err := store.ReloadIfChanged()
+	if err != nil || !changed {
+		t.Fatalf("expected ReloadIfChanged to detect external edit, got changed=%v err=%v", changed, err)
+	}
+	if got.General.LogLevel != "warn" {
+		t.Fatalf("expected reloaded log_level=warn, got %q", got.General.LogLevel)
+	}
+	// Second poll should be a no-op
+	if _, changed2, err := store.ReloadIfChanged(); err != nil || changed2 {
+		t.Fatalf("expected second poll to report unchanged, got changed=%v err=%v", changed2, err)
+	}
+}

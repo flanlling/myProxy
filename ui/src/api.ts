@@ -1,6 +1,7 @@
 import type {
   CheckResult,
   GeneralConfig,
+  GeoUpdateResult,
   ImportNodesResult,
   LogEntry,
   Profile,
@@ -9,6 +10,8 @@ import type {
   Snapshot,
   SystemInfo,
   TunnelConfig,
+  UpdateInfo,
+  UpdateProgress,
   V2RayNode,
   V2RaySubscription,
 } from './types';
@@ -55,6 +58,25 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ enabled }),
     });
+  },
+  checkForUpdates(): Promise<UpdateInfo> {
+    if (isWails()) return wailsSvc()!.CheckForUpdates();
+    return httpJson('/api/update/check');
+  },
+  applyAppUpdate(info: UpdateInfo): Promise<void> {
+    if (isWails()) return wailsSvc()!.ApplyAppUpdate(info);
+    return httpJson('/api/update/apply', {
+      method: 'POST',
+      body: JSON.stringify(info),
+    });
+  },
+  updateGeoData(): Promise<GeoUpdateResult> {
+    if (isWails()) return wailsSvc()!.UpdateGeoData();
+    return httpJson('/api/update/geo', { method: 'POST' });
+  },
+  reloadProfileFromDisk(): Promise<Profile> {
+    if (isWails()) return wailsSvc()!.ReloadProfileFromDisk();
+    return httpJson('/api/profile/reload', { method: 'POST' });
   },
   toggleInterception(): Promise<{ intercepting: boolean }> {
     if (isWails()) {
@@ -274,7 +296,9 @@ export const api = {
   subscribeEvents(
     onSnapshot: (s: Snapshot) => void,
     onLog: (l: LogEntry) => void,
-    onProfileUpdated?: (p: Profile) => void
+    onProfileUpdated?: (p: Profile) => void,
+    onUpdateAvailable?: (info: UpdateInfo) => void,
+    onUpdateProgress?: (progress: UpdateProgress) => void
   ): () => void {
     if (isWails() && window.runtime?.EventsOn) {
       const offSnap = window.runtime.EventsOn('monitor:snapshot', onSnapshot);
@@ -282,10 +306,18 @@ export const api = {
       const offProf = onProfileUpdated
         ? window.runtime.EventsOn('profile:updated', onProfileUpdated)
         : undefined;
+      const offUpdAvail = onUpdateAvailable
+        ? window.runtime.EventsOn('monitor:update_available', onUpdateAvailable)
+        : undefined;
+      const offUpdProg = onUpdateProgress
+        ? window.runtime.EventsOn('monitor:update_progress', onUpdateProgress)
+        : undefined;
       return () => {
         offSnap?.();
         offLog?.();
         offProf?.();
+        offUpdAvail?.();
+        offUpdProg?.();
       };
     }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -295,6 +327,9 @@ export const api = {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'snapshot') onSnapshot(msg.payload);
         else if (msg.type === 'log') onLog(msg.payload);
+        else if (msg.type === 'profile_updated' && onProfileUpdated) onProfileUpdated(msg.payload);
+        else if (msg.type === 'update_available' && onUpdateAvailable) onUpdateAvailable(msg.payload);
+        else if (msg.type === 'update_progress' && onUpdateProgress) onUpdateProgress(msg.payload);
       } catch {
         // ignore
       }

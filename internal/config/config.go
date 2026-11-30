@@ -85,6 +85,8 @@ type V2RaySubscription struct {
 // GeneralConfig controls global interception, DNS, and UI behavior.
 type GeneralConfig struct {
 	LaunchAtStartup       bool   `yaml:"launch_at_startup" json:"launchAtStartup"`
+	HotReloadConfig       bool   `yaml:"hot_reload_config" json:"hotReloadConfig"`
+	AutoCheckUpdate       bool   `yaml:"auto_check_update" json:"autoCheckUpdate"`
 	AutoStartInterception bool   `yaml:"auto_start_interception" json:"autoStartInterception"`
 	AutoStartTunnels      bool   `yaml:"auto_start_tunnels" json:"autoStartTunnels"`
 	RouteMode             string `yaml:"route_mode" json:"routeMode"` // "rules" or "global"
@@ -162,6 +164,8 @@ func DefaultProfile() Profile {
 	return Profile{
 		Version: "1.0",
 		General: GeneralConfig{
+			HotReloadConfig:       true,
+			AutoCheckUpdate:       true,
 			AutoStartInterception: false,
 			AutoStartTunnels:      true,
 			RouteMode:             RouteModeRules,

@@ -20,10 +20,11 @@ import (
 	"myproxifier/internal/relay"
 	"myproxifier/internal/rules"
 	"myproxifier/internal/tunnel"
+	"myproxifier/internal/updater"
 	"myproxifier/internal/v2ray"
 )
 
-const AppVersion = "1.3.0"
+const AppVersion = "1.4.0"
 
 // ImportNodesResult summarizes how many V2Ray nodes were imported.
 type ImportNodesResult struct {
@@ -56,10 +57,13 @@ type Service struct {
 	v2rayMgr     *v2ray.Manager
 	dnsCache     *dns.Cache
 	fakeIPs      *dns.FakeIPPool
-	handler      *relay.Handler
-	interceptor  *interceptor.WintunInterceptor
-	wailsMode    bool
-	eventSub     chan monitor.Event
+	handler       *relay.Handler
+	interceptor   *interceptor.WintunInterceptor
+	wailsMode     bool
+	eventSub      chan monitor.Event
+	quitHandler   func()
+	startedHidden bool
+	updating      bool
 }
 
 // NewService wires up every subsystem using the YAML profile at profilePath.
@@ -108,6 +112,20 @@ func (s *Service) Hub() *monitor.Hub {
 	return s.hub
 }
 
+// SetQuitHandler registers the callback used to cleanly exit the process during self-update.
+func (s *Service) SetQuitHandler(fn func()) {
+	s.mu.Lock()
+	s.quitHandler = fn
+	s.mu.Unlock()
+}
+
+// SetStartedHidden records whether the app was launched with --minimized so updates preserve it.
+func (s *Service) SetStartedHidden(hidden bool) {
+	s.mu.Lock()
+	s.startedHidden = hidden
+	s.mu.Unlock()
+}
+
 // Startup initializes runtime background services (called by Wails or headless main).
 func (s *Service) Startup(ctx context.Context, wailsMode bool) {
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -140,6 +158,10 @@ func (s *Service) Startup(ctx context.Context, wailsMode bool) {
 			s.hub.Log("error", "system", "自动启动透明拦截失败: %v", err)
 		}
 	}
+
+	// Start background profile.yaml hot-reload watcher & optional update check
+	go s.watchProfileLoop(runCtx)
+	go s.autoCheckUpdateOnce(runCtx)
 
 	// Push live events to Wails frontend when running in desktop mode
 	if wailsMode && ctx != nil {
@@ -1023,6 +1045,215 @@ func (s *Service) applyProfile(p config.Profile, autoStartTunnels bool) {
 	s.v2rayMgr.UpdateConfig(p.V2Ray)
 	s.interceptor.UpdateProfile(p)
 	s.tunnelMgr.Sync(p.Tunnels, autoStartTunnels)
+}
+
+// --- Hot-Update (App Self-Update, GeoIP/GeoSite Hot-Update, profile.yaml Hot-Reload) ---
+
+func (s *Service) updateDialers() []proxy.Dialer {
+	if s.v2rayMgr.Running() {
+		return []proxy.Dialer{s.v2rayMgr, s.directDialer}
+	}
+	return []proxy.Dialer{s.directDialer}
+}
+
+// CheckForUpdates queries GitHub Releases for a newer version of MyProxifier.
+func (s *Service) CheckForUpdates() (updater.UpdateInfo, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	info, err := updater.CheckUpdate(ctx, AppVersion, s.updateDialers()...)
+	if err != nil {
+		s.hub.Log("warn", "system", "检查软件更新失败: %v", err)
+		return updater.UpdateInfo{}, err
+	}
+	if info.HasUpdate {
+		s.hub.Log("info", "system", "发现新版本 %s (当前 %s)", info.LatestVersion, info.CurrentVersion)
+		s.hub.Broadcast("update_available", info)
+	} else {
+		s.hub.Log("info", "system", "当前已是最新版本 (%s)", info.CurrentVersion)
+	}
+	return info, nil
+}
+
+// ApplyAppUpdate downloads, verifies, extracts, and hot-swaps the application to the new release.
+func (s *Service) ApplyAppUpdate(info updater.UpdateInfo) error {
+	s.mu.Lock()
+	if s.updating {
+		s.mu.Unlock()
+		return fmt.Errorf("已有更新任务正在进行中，请稍候")
+	}
+	s.updating = true
+	quitFn := s.quitHandler
+	hidden := s.startedHidden
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		s.updating = false
+		s.mu.Unlock()
+	}()
+
+	if info.DownloadURL == "" {
+		latest, err := s.CheckForUpdates()
+		if err != nil {
+			return err
+		}
+		info = latest
+	}
+	if !info.HasUpdate && info.DownloadURL == "" {
+		return fmt.Errorf("未找到可用的安装包更新")
+	}
+
+	var relaunchArgs []string
+	if hidden {
+		relaunchArgs = []string{"--minimized"}
+	}
+
+	s.hub.Log("info", "system", "开始热更新至 %s (%s)...", info.LatestVersion, info.AssetName)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	err := updater.ApplyUpdate(
+		ctx,
+		info,
+		"",
+		relaunchArgs,
+		func(p updater.UpdateProgress) {
+			s.hub.Broadcast("update_progress", p)
+			if p.Stage == "verifying" || p.Stage == "extracting" || p.Stage == "applying" || p.Stage == "done" {
+				s.hub.Log("info", "system", "[热更新] %s", p.Message)
+			}
+		},
+		func() {
+			// Release Wintun, xray.exe, and SSH handles cleanly before replacement
+			_ = s.interceptor.Stop()
+			_ = s.v2rayMgr.Stop()
+			s.tunnelMgr.StopAll()
+		},
+		func() {
+			if quitFn != nil {
+				quitFn()
+			} else {
+				os.Exit(0)
+			}
+		},
+		s.updateDialers()...,
+	)
+	if err != nil {
+		s.hub.Log("error", "system", "应用热更新失败: %v", err)
+		return err
+	}
+	return nil
+}
+
+// UpdateGeoData downloads fresh geoip.dat & geosite.dat and hot-reloads Xray without restarting the app
+// or disconnecting SSH tunnels.
+func (s *Service) UpdateGeoData() (updater.GeoUpdateResult, error) {
+	p := s.store.Get()
+	targetDir := ""
+	if corePath := v2ray.FindCorePath(p.V2Ray.CorePath); corePath != "" {
+		targetDir = filepath.Dir(corePath)
+	} else if exe, err := os.Executable(); err == nil {
+		targetDir = filepath.Dir(exe)
+	} else {
+		targetDir = "."
+	}
+
+	s.hub.Log("info", "v2ray", "正在在线热更新 geoip.dat / geosite.dat 规则库至 %s ...", targetDir)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	res, err := updater.UpdateGeoData(
+		ctx,
+		targetDir,
+		"",
+		"",
+		func(doSwap func() error) (bool, error) {
+			wasRunning := s.v2rayMgr.Running()
+			activeNodeID := s.store.Get().V2Ray.ActiveNodeID
+			if wasRunning {
+				_ = s.v2rayMgr.Stop()
+				time.Sleep(250 * time.Millisecond)
+			}
+			swapErr := doSwap()
+			if wasRunning && activeNodeID != "" {
+				if startErr := s.v2rayMgr.Start(activeNodeID); startErr != nil {
+					s.hub.Log("warn", "v2ray", "规则库替换后重启 Xray 失败: %v", startErr)
+				}
+			}
+			return wasRunning, swapErr
+		},
+		s.updateDialers()...,
+	)
+	if err != nil {
+		s.hub.Log("error", "v2ray", "规则库热更新失败: %v", err)
+		return updater.GeoUpdateResult{}, err
+	}
+	s.hub.Log("info", "v2ray", "%s", res.Message)
+	return res, nil
+}
+
+// ReloadProfileFromDisk reloads profile.yaml immediately and hot-applies all rules/tunnels/V2Ray settings.
+func (s *Service) ReloadProfileFromDisk() (config.Profile, error) {
+	p, err := s.store.ForceReload()
+	if err != nil {
+		return config.Profile{}, fmt.Errorf("重新加载配置文件失败: %w", err)
+	}
+	s.applyProfile(p, false)
+	s.emitProfileUpdated(p)
+	s.hub.Log("info", "system", "已从磁盘热重载配置文件 (%s)", s.store.Path())
+	return p, nil
+}
+
+func (s *Service) watchProfileLoop(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !s.store.Get().General.HotReloadConfig {
+				continue
+			}
+			p, changed, err := s.store.ReloadIfChanged()
+			if err != nil || !changed {
+				continue
+			}
+			s.applyProfile(p, false)
+			s.emitProfileUpdated(p)
+			s.hub.Log("info", "system", "检测到 profile.yaml 外部变更，已自动热重载全部规则与配置")
+		}
+	}
+}
+
+func (s *Service) autoCheckUpdateOnce(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(8 * time.Second):
+	}
+	if !s.store.Get().General.AutoCheckUpdate {
+		return
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	info, err := updater.CheckUpdate(checkCtx, AppVersion, s.updateDialers()...)
+	if err != nil || !info.HasUpdate {
+		return
+	}
+	s.hub.Log("info", "system", "检测到可用新版本 %s，可在「全局设置」中一键热更新", info.LatestVersion)
+	s.hub.Broadcast("update_available", info)
+}
+
+func (s *Service) emitProfileUpdated(p config.Profile) {
+	s.mu.Lock()
+	wailsMode := s.wailsMode
+	ctx := s.wailsCtx
+	s.mu.Unlock()
+	if wailsMode && ctx != nil {
+		wailsRuntime.EventsEmit(ctx, "profile:updated", p)
+	}
+	s.hub.Broadcast("profile_updated", p)
 }
 
 func hasWintunDLL() bool {

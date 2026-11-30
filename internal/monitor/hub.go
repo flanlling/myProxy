@@ -180,6 +180,12 @@ func (h *Hub) Unsubscribe(ch chan Event) {
 	h.subMu.Unlock()
 }
 
+// Broadcast emits a custom real-time event (e.g. "update_progress", "update_available", "profile_updated")
+// to all Wails & WebSocket subscribers.
+func (h *Hub) Broadcast(evType string, payload interface{}) {
+	h.broadcast(Event{Type: evType, Payload: payload})
+}
+
 func (h *Hub) broadcast(ev Event) {
 	h.subMu.RLock()
 	defer h.subMu.RUnlock()

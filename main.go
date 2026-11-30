@@ -81,6 +81,16 @@ func runDesktop(svc *app.Service, distFS fs.FS, startHidden bool) {
 	httpSrv := api.NewServer(addr, svc, distFS)
 	httpSrv.Start()
 
+	svc.SetStartedHidden(startHidden)
+	svc.SetQuitHandler(func() {
+		forceQuit.Store(true)
+		if appCtx != nil {
+			wailsRuntime.Quit(appCtx)
+		} else {
+			os.Exit(0)
+		}
+	})
+
 	windowTitle := fmt.Sprintf("MyProxifier v%s - 透明代理 / V2Ray / SSH 隧道", app.AppVersion)
 
 	err := wails.Run(&options.App{
@@ -182,6 +192,14 @@ func runDesktop(svc *app.Service, distFS fs.FS, startHidden bool) {
 					_, _ = svc.RefreshAllV2RaySubscriptions()
 					if appCtx != nil {
 						wailsRuntime.EventsEmit(appCtx, "profile:updated", svc.GetProfile())
+					}
+				},
+				OnCheckUpdate: func() {
+					info, err := svc.CheckForUpdates()
+					if err == nil && info.HasUpdate && appCtx != nil {
+						wailsRuntime.WindowShow(appCtx)
+						wailsRuntime.WindowUnminimise(appCtx)
+						tray.ApplyWindowIcon(windowTitle)
 					}
 				},
 				GetTermProxyCmd: func() string {
