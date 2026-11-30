@@ -59,6 +59,8 @@ const emptySub = (): V2RaySubscription => ({
   name: '',
   url: '',
   enabled: true,
+  autoUpdateHours: 12,
+  filterExclude: '过期|剩余流量|官网|到期',
   nodeCount: 0,
 });
 
@@ -77,6 +79,8 @@ export const V2RayView: React.FC<Props> = ({
   const [editing, setEditing] = useState<V2RayNode | null>(null);
   const [latencies, setLatencies] = useState<Record<string, CheckResult>>({});
   const [testingAll, setTestingAll] = useState(false);
+  const [testingReal, setTestingReal] = useState(false);
+  const [selectingFastest, setSelectingFastest] = useState(false);
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null);
   const [busyNodeId, setBusyNodeId] = useState<string | null>(null);
 
@@ -87,6 +91,9 @@ export const V2RayView: React.FC<Props> = ({
     localHttpAddr: '127.0.0.1:10809',
     activeNodeId: '',
     bypassCn: true,
+    autoFailover: false,
+    failoverIntervalSec: 60,
+    latencyTestUrl: 'https://www.gstatic.com/generate_204',
     nodes: [],
     subscriptions: [],
   };
@@ -97,7 +104,16 @@ export const V2RayView: React.FC<Props> = ({
     localSocksAddr: v2.localSocksAddr || '127.0.0.1:10808',
     localHttpAddr: v2.localHttpAddr || '127.0.0.1:10809',
     bypassCn: v2.bypassCn,
+    allowLan: Boolean(v2.allowLan),
+    autoFailover: Boolean(v2.autoFailover),
+    failoverIntervalSec: v2.failoverIntervalSec || 60,
+    latencyTestUrl: v2.latencyTestUrl || 'https://www.gstatic.com/generate_204',
   });
+  const [lanIps, setLanIps] = useState<string[]>([]);
+
+  React.useEffect(() => {
+    api.getLANAddresses().then((ips) => setLanIps(ips || [])).catch(() => {});
+  }, [coreCfgOpen]);
 
   React.useEffect(() => {
     setCoreForm({
@@ -106,8 +122,22 @@ export const V2RayView: React.FC<Props> = ({
       localSocksAddr: v2.localSocksAddr || '127.0.0.1:10808',
       localHttpAddr: v2.localHttpAddr || '127.0.0.1:10809',
       bypassCn: v2.bypassCn,
+      allowLan: Boolean(v2.allowLan),
+      autoFailover: Boolean(v2.autoFailover),
+      failoverIntervalSec: v2.failoverIntervalSec || 60,
+      latencyTestUrl: v2.latencyTestUrl || 'https://www.gstatic.com/generate_204',
     });
-  }, [v2.autoStart, v2.corePath, v2.localSocksAddr, v2.localHttpAddr, v2.bypassCn]);
+  }, [
+    v2.autoStart,
+    v2.corePath,
+    v2.localSocksAddr,
+    v2.localHttpAddr,
+    v2.bypassCn,
+    v2.allowLan,
+    v2.autoFailover,
+    v2.failoverIntervalSec,
+    v2.latencyTestUrl,
+  ]);
 
   const nodes = v2.nodes || [];
   const subs = v2.subscriptions || [];
@@ -206,11 +236,38 @@ export const V2RayView: React.FC<Props> = ({
       const res = await api.testAllV2RayNodes();
       setLatencies(res);
       const okCount = Object.values(res).filter((r) => r.ok).length;
-      onNotify(`批量测速完成：${okCount} / ${nodes.length} 个节点连通`);
+      onNotify(`TCP 批量测速完成：${okCount} / ${nodes.length} 个节点连通`);
     } catch (e: any) {
       onNotify(e.message || '批量测速失败', false);
     } finally {
       setTestingAll(false);
+    }
+  };
+
+  const handleTestAllReal = async () => {
+    setTestingReal(true);
+    try {
+      const res = await api.testAllV2RayNodesReal();
+      setLatencies(res);
+      const okCount = Object.values(res).filter((r) => r.ok).length;
+      onNotify(`HTTP 204 真连接测速完成：${okCount} / ${nodes.length} 个节点真正可用`);
+    } catch (e: any) {
+      onNotify(e.message || '真连接测速失败', false);
+    } finally {
+      setTestingReal(false);
+    }
+  };
+
+  const handleSelectFastest = async () => {
+    setSelectingFastest(true);
+    try {
+      const next = await api.selectFastestV2RayNode();
+      onProfileChange(next);
+      onNotify('已按真连接延迟自动切换至最快可用节点');
+    } catch (e: any) {
+      onNotify(e.message || '自动优选失败', false);
+    } finally {
+      setSelectingFastest(false);
     }
   };
 
@@ -297,16 +354,22 @@ export const V2RayView: React.FC<Props> = ({
 
   const handleSaveCoreSettings = async () => {
     try {
-      const next = await api.saveV2RaySettings(
+      await api.saveV2RaySettings(
         coreForm.autoStart,
         coreForm.corePath,
         coreForm.localSocksAddr,
         coreForm.localHttpAddr,
         coreForm.bypassCn
       );
+      await api.setV2RayAllowLAN(coreForm.allowLan);
+      const next = await api.saveV2RayFailoverSettings(
+        coreForm.autoFailover,
+        coreForm.failoverIntervalSec,
+        coreForm.latencyTestUrl
+      );
       onProfileChange(next);
       setCoreCfgOpen(false);
-      onNotify('V2Ray 核心设置已保存');
+      onNotify('V2Ray 核心、局域网共享与故障转移设置已保存');
     } catch (e: any) {
       onNotify(e.message || '保存设置失败', false);
     }
@@ -356,8 +419,14 @@ export const V2RayView: React.FC<Props> = ({
           <button className="btn sm" onClick={() => setSubsOpen(true)}>
             <Rss size={13} /> 订阅 ({subs.length})
           </button>
-          <button className="btn sm" disabled={testingAll || nodes.length === 0} onClick={handleTestAll}>
-            <Zap size={13} /> {testingAll ? '测速中...' : '全部测速'}
+          <button className="btn sm" disabled={testingAll || nodes.length === 0} onClick={handleTestAll} title="快速 TCP 端口连通测速">
+            <Zap size={13} /> {testingAll ? '测速中...' : 'TCP 测速'}
+          </button>
+          <button className="btn sm" disabled={testingReal || nodes.length === 0} onClick={handleTestAllReal} title="经 Xray 实际请求 HTTP 204 真连接测速">
+            <Zap size={13} color="#4ade80" /> {testingReal ? '真测中...' : '真连接测速'}
+          </button>
+          <button className="btn sm" disabled={selectingFastest || nodes.length === 0} onClick={handleSelectFastest} title="自动实测并切换到真连接最快节点">
+            <RefreshCw size={13} /> {selectingFastest ? '优选中...' : '一键优选'}
           </button>
           <button className="btn sm" disabled={nodes.length === 0} onClick={() => handleCopyLinks('')}>
             <Copy size={13} /> 导出链接
@@ -600,6 +669,24 @@ export const V2RayView: React.FC<Props> = ({
                     <button className="btn primary" onClick={handleAddSub}>添加</button>
                   </div>
                 </div>
+                <div className="field">
+                  <label>自动定时刷新间隔（小时，0=不自动）</label>
+                  <input
+                    type="number"
+                    className="input mono"
+                    value={subDraft.autoUpdateHours ?? 12}
+                    onChange={(e) => setSubDraft({ ...subDraft, autoUpdateHours: Number(e.target.value) || 0 })}
+                  />
+                </div>
+                <div className="field">
+                  <label>排除节点关键词（竖线分隔）</label>
+                  <input
+                    className="input"
+                    placeholder="过期|剩余流量|官网|到期"
+                    value={subDraft.filterExclude || ''}
+                    onChange={(e) => setSubDraft({ ...subDraft, filterExclude: e.target.value })}
+                  />
+                </div>
               </div>
 
               {subs.length === 0 ? (
@@ -710,6 +797,50 @@ export const V2RayView: React.FC<Props> = ({
                     />
                     软件启动时自动启动上次选中的 V2Ray 节点
                   </label>
+                </div>
+                <div className="field full">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={coreForm.allowLan}
+                      onChange={(e) => setCoreForm({ ...coreForm, allowLan: e.target.checked })}
+                    />
+                    允许局域网设备共享代理（监听 <code>0.0.0.0</code>，手机/测试机可直连本机代理端口）
+                  </label>
+                  {coreForm.allowLan && lanIps.length > 0 && (
+                    <div className="muted mono" style={{ fontSize: 11.5, marginTop: 4 }}>
+                      局域网连接地址：{lanIps.map((ip) => `${ip}:${(coreForm.localHttpAddr.split(':')[1] || '10809')} (HTTP) / ${ip}:${(coreForm.localSocksAddr.split(':')[1] || '10808')} (SOCKS5)`).join('  |  ')}
+                    </div>
+                  )}
+                </div>
+                <div className="field full">
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={coreForm.autoFailover}
+                      onChange={(e) => setCoreForm({ ...coreForm, autoFailover: e.target.checked })}
+                    />
+                    开启断线自动故障转移（连续 2 次真连接探测失败自动切换至最快备用节点）
+                  </label>
+                </div>
+                <div className="field">
+                  <label>健康探测间隔（秒）</label>
+                  <input
+                    type="number"
+                    className="input mono"
+                    value={coreForm.failoverIntervalSec}
+                    onChange={(e) =>
+                      setCoreForm({ ...coreForm, failoverIntervalSec: Number(e.target.value) || 60 })
+                    }
+                  />
+                </div>
+                <div className="field">
+                  <label>真连接测试 URL (HTTP 204)</label>
+                  <input
+                    className="input mono"
+                    value={coreForm.latencyTestUrl}
+                    onChange={(e) => setCoreForm({ ...coreForm, latencyTestUrl: e.target.value })}
+                  />
                 </div>
               </div>
             </div>

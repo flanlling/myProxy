@@ -1,12 +1,16 @@
 import type {
   CheckResult,
+  DiagnosticReport,
   GeneralConfig,
   GeoUpdateResult,
   ImportNodesResult,
+  ImportTunnelsResult,
   LogEntry,
+  PortConflict,
   Profile,
   ProxyConfig,
   RuleConfig,
+  RunningProcess,
   Snapshot,
   SystemInfo,
   TunnelConfig,
@@ -14,6 +18,7 @@ import type {
   UpdateProgress,
   V2RayNode,
   V2RaySubscription,
+  WebDAVSyncConfig,
 } from './types';
 
 declare global {
@@ -77,6 +82,57 @@ export const api = {
   reloadProfileFromDisk(): Promise<Profile> {
     if (isWails()) return wailsSvc()!.ReloadProfileFromDisk();
     return httpJson('/api/profile/reload', { method: 'POST' });
+  },
+  setSystemProxyMode(mode: 'off' | 'global' | 'pac'): Promise<Profile> {
+    if (isWails()) return wailsSvc()!.SetSystemProxyMode(mode);
+    return httpJson('/api/sysproxy', {
+      method: 'POST',
+      body: JSON.stringify({ mode }),
+    });
+  },
+  listNamedProfiles(): Promise<string[]> {
+    if (isWails()) return wailsSvc()!.ListNamedProfiles();
+    return httpJson('/api/profiles');
+  },
+  saveNamedProfile(name: string): Promise<string[]> {
+    if (isWails()) return wailsSvc()!.SaveNamedProfile(name);
+    return httpJson('/api/profiles', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  },
+  switchNamedProfile(name: string): Promise<Profile> {
+    if (isWails()) return wailsSvc()!.SwitchNamedProfile(name);
+    return httpJson('/api/profiles/switch', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  },
+  deleteNamedProfile(name: string): Promise<string[]> {
+    if (isWails()) return wailsSvc()!.DeleteNamedProfile(name);
+    return httpJson(`/api/profiles?name=${encodeURIComponent(name)}`, { method: 'DELETE' });
+  },
+  listRunningProcesses(): Promise<RunningProcess[]> {
+    if (isWails()) return wailsSvc()!.ListRunningProcesses();
+    return httpJson('/api/processes');
+  },
+  runNetworkDiagnostics(): Promise<DiagnosticReport> {
+    if (isWails()) return wailsSvc()!.RunNetworkDiagnostics();
+    return httpJson('/api/diagnostics');
+  },
+  pushCloudSync(cfg: WebDAVSyncConfig): Promise<void> {
+    if (isWails()) return wailsSvc()!.PushCloudSync(cfg);
+    return httpJson('/api/sync/push', {
+      method: 'POST',
+      body: JSON.stringify(cfg),
+    });
+  },
+  pullCloudSync(cfg: WebDAVSyncConfig): Promise<Profile> {
+    if (isWails()) return wailsSvc()!.PullCloudSync(cfg);
+    return httpJson('/api/sync/pull', {
+      method: 'POST',
+      body: JSON.stringify(cfg),
+    });
   },
   toggleInterception(): Promise<{ intercepting: boolean }> {
     if (isWails()) {
@@ -146,6 +202,31 @@ export const api = {
   importSSHFile(): Promise<TunnelConfig> {
     if (isWails()) return wailsSvc()!.ImportSSHFile();
     return Promise.reject(new Error('浏览器模式请粘贴 SSH 命令或脚本内容进行解析'));
+  },
+  importOpenSSHConfig(customPath = ''): Promise<ImportTunnelsResult> {
+    if (isWails()) return wailsSvc()!.ImportOpenSSHConfig(customPath);
+    return httpJson('/api/tunnels/import-ssh-config', {
+      method: 'POST',
+      body: JSON.stringify({ path: customPath }),
+    });
+  },
+  checkTunnelPortConflicts(id: string): Promise<PortConflict[]> {
+    if (isWails()) return wailsSvc()!.CheckTunnelPortConflicts(id);
+    return httpJson(`/api/tunnels/conflicts?id=${encodeURIComponent(id)}`);
+  },
+  startTunnelGroup(group: string): Promise<void> {
+    if (isWails()) return wailsSvc()!.StartTunnelGroup(group);
+    return httpJson('/api/tunnels/group', {
+      method: 'POST',
+      body: JSON.stringify({ group, action: 'start' }),
+    });
+  },
+  stopTunnelGroup(group: string): Promise<void> {
+    if (isWails()) return wailsSvc()!.StopTunnelGroup(group);
+    return httpJson('/api/tunnels/group', {
+      method: 'POST',
+      body: JSON.stringify({ group, action: 'stop' }),
+    });
   },
   pickFile(title: string, pattern: string): Promise<string> {
     if (isWails()) return wailsSvc()!.PickFile(title, pattern);
@@ -259,6 +340,42 @@ export const api = {
   testAllV2RayNodes(): Promise<Record<string, CheckResult>> {
     if (isWails()) return wailsSvc()!.TestAllV2RayNodes();
     return httpJson('/api/v2ray/test-all', { method: 'POST' });
+  },
+  testV2RayNodeReal(id: string): Promise<CheckResult> {
+    if (isWails()) return wailsSvc()!.TestV2RayNodeReal(id);
+    return httpJson(`/api/v2ray/test-real?id=${encodeURIComponent(id)}`, { method: 'POST' });
+  },
+  testAllV2RayNodesReal(): Promise<Record<string, CheckResult>> {
+    if (isWails()) return wailsSvc()!.TestAllV2RayNodesReal();
+    return httpJson('/api/v2ray/test-all-real', { method: 'POST' });
+  },
+  selectFastestV2RayNode(): Promise<Profile> {
+    if (isWails()) return wailsSvc()!.SelectFastestV2RayNode();
+    return httpJson('/api/v2ray/select-fastest', { method: 'POST' });
+  },
+  saveV2RayFailoverSettings(
+    autoFailover: boolean,
+    failoverIntervalSec: number,
+    latencyTestUrl: string
+  ): Promise<Profile> {
+    if (isWails()) {
+      return wailsSvc()!.SaveV2RayFailoverSettings(autoFailover, failoverIntervalSec, latencyTestUrl);
+    }
+    return httpJson('/api/v2ray/failover', {
+      method: 'POST',
+      body: JSON.stringify({ autoFailover, failoverIntervalSec, latencyTestUrl }),
+    });
+  },
+  setV2RayAllowLAN(allow: boolean): Promise<Profile> {
+    if (isWails()) return wailsSvc()!.SetV2RayAllowLAN(allow);
+    return httpJson('/api/v2ray/allow-lan', {
+      method: 'POST',
+      body: JSON.stringify({ allow }),
+    });
+  },
+  getLANAddresses(): Promise<string[]> {
+    if (isWails()) return wailsSvc()!.GetLANAddresses();
+    return httpJson('/api/lan-ips');
   },
   getRoutingPreset(): Promise<string> {
     if (isWails()) return wailsSvc()!.GetRoutingPreset();

@@ -9,7 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, isWails } from '../api';
-import type { Profile, RuleConfig } from '../types';
+import type { Profile, RuleConfig, RunningProcess } from '../types';
 
 interface Props {
   profile: Profile;
@@ -38,6 +38,36 @@ export const RulesView: React.FC<Props> = ({
   onConsumeDraft,
 }) => {
   const [editing, setEditing] = useState<RuleConfig | null>(initialDraft || null);
+  const [runningProcs, setRunningProcs] = useState<RunningProcess[]>([]);
+
+  const loadRunningProcs = async () => {
+    try {
+      const list = await api.listRunningProcesses();
+      setRunningProcs(list || []);
+    } catch {
+      // ignore
+    }
+  };
+
+  React.useEffect(() => {
+    if (editing && !editing.isDefault && runningProcs.length === 0) {
+      loadRunningProcs();
+    }
+  }, [editing]);
+
+  const appendProcessToRule = (procName: string) => {
+    if (!editing || !procName) return;
+    const cur = editing.applications.trim();
+    if (!cur || cur.toLowerCase() === 'any') {
+      setEditing({ ...editing, applications: procName });
+      return;
+    }
+    const parts = cur.split(';').map((s) => s.trim()).filter(Boolean);
+    if (!parts.some((p) => p.toLowerCase() === procName.toLowerCase())) {
+      parts.push(procName);
+    }
+    setEditing({ ...editing, applications: parts.join('; ') });
+  };
 
   React.useEffect(() => {
     if (initialDraft) {
@@ -268,6 +298,23 @@ export const RulesView: React.FC<Props> = ({
                             <FolderOpen size={14} /> 选择 .exe
                           </button>
                         )}
+                      </div>
+                      <div className="input-row" style={{ marginTop: 4 }}>
+                        <select
+                          className="select"
+                          value=""
+                          onChange={(e) => appendProcessToRule(e.target.value)}
+                        >
+                          <option value="">+ 从当前正在运行的进程中快速添加...</option>
+                          {runningProcs.map((p) => (
+                            <option key={p.name} value={p.name}>
+                              {p.name} {p.count > 1 ? `(${p.count})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                        <button type="button" className="btn sm" onClick={loadRunningProcs}>
+                          刷新进程
+                        </button>
                       </div>
                     </div>
 

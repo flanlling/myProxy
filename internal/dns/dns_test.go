@@ -103,3 +103,34 @@ func TestFakeIPUniqueness(t *testing.T) {
 		t.Fatalf("expected stable FakeIP for same domain: %s vs %s", a, a2)
 	}
 }
+
+func TestCustomHostsAndDomainDNS(t *testing.T) {
+	hosts := `
+# Corporate hosts
+172.17.31.15 db.corp.internal pg.corp.internal
+*.dev.local=192.168.10.20
+`
+	if ip := LookupCustomHost(hosts, "db.corp.internal"); ip == nil || ip.String() != "172.17.31.15" {
+		t.Fatalf("LookupCustomHost exact failed: %v", ip)
+	}
+	if ip := LookupCustomHost(hosts, "api.dev.local"); ip == nil || ip.String() != "192.168.10.20" {
+		t.Fatalf("LookupCustomHost wildcard failed: %v", ip)
+	}
+	if ip := LookupCustomHost(hosts, "google.com"); ip != nil {
+		t.Fatalf("unexpected custom host match: %v", ip)
+	}
+
+	rules := `
+*.corp.internal=10.0.0.53
+git.company.local=192.168.1.2:5353
+`
+	if srv := MatchDomainDNS(rules, "jira.corp.internal"); srv != "10.0.0.53:53" {
+		t.Fatalf("MatchDomainDNS = %q, want 10.0.0.53:53", srv)
+	}
+	if srv := MatchDomainDNS(rules, "git.company.local"); srv != "192.168.1.2:5353" {
+		t.Fatalf("MatchDomainDNS = %q, want 192.168.1.2:5353", srv)
+	}
+	if srv := MatchDomainDNS(rules, "example.com"); srv != "" {
+		t.Fatalf("unexpected DomainDNS match: %q", srv)
+	}
+}

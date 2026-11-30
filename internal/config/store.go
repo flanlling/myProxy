@@ -258,6 +258,13 @@ func encryptProfileSecrets(p *Profile) error {
 			return err
 		}
 	}
+	var err error
+	if p.General.WebDAV.Password, err = EncryptSecret(p.General.WebDAV.Password); err != nil {
+		return err
+	}
+	if p.General.WebDAV.Passphrase, err = EncryptSecret(p.General.WebDAV.Passphrase); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -282,6 +289,20 @@ func decryptProfileSecrets(p *Profile) error {
 		var err error
 		if p.V2Ray.Nodes[i].UUID, err = DecryptSecret(p.V2Ray.Nodes[i].UUID); err != nil {
 			p.V2Ray.Nodes[i].UUID = ""
+		}
+	}
+	if p.General.WebDAV.Password != "" {
+		if dec, err := DecryptSecret(p.General.WebDAV.Password); err == nil {
+			p.General.WebDAV.Password = dec
+		} else {
+			p.General.WebDAV.Password = ""
+		}
+	}
+	if p.General.WebDAV.Passphrase != "" {
+		if dec, err := DecryptSecret(p.General.WebDAV.Passphrase); err == nil {
+			p.General.WebDAV.Passphrase = dec
+		} else {
+			p.General.WebDAV.Passphrase = ""
 		}
 	}
 	return nil

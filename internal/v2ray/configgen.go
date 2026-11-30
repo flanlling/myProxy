@@ -16,6 +16,9 @@ func GenerateXrayConfig(cfg config.V2RayConfig, node config.V2RayNode, hasGeoFil
 	if err != nil {
 		return nil, fmt.Errorf("无效的 V2Ray 本地 SOCKS5 地址: %w", err)
 	}
+	if cfg.AllowLAN {
+		socksHost = "0.0.0.0"
+	}
 	inbounds := []map[string]interface{}{
 		{
 			"tag":      "socks-in",
@@ -35,6 +38,9 @@ func GenerateXrayConfig(cfg config.V2RayConfig, node config.V2RayNode, hasGeoFil
 
 	if strings.TrimSpace(cfg.LocalHTTPAddr) != "" {
 		if httpHost, httpPort, herr := splitHostPortInt(cfg.LocalHTTPAddr); herr == nil {
+			if cfg.AllowLAN {
+				httpHost = "0.0.0.0"
+			}
 			inbounds = append(inbounds, map[string]interface{}{
 				"tag":      "http-in",
 				"listen":   httpHost,

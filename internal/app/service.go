@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -19,15 +20,22 @@ import (
 	"myproxifier/internal/proxy"
 	"myproxifier/internal/relay"
 	"myproxifier/internal/rules"
+	"myproxifier/internal/sysproxy"
 	"myproxifier/internal/tunnel"
 	"myproxifier/internal/updater"
 	"myproxifier/internal/v2ray"
 )
 
-const AppVersion = "1.4.0"
+const AppVersion = "2.0.0"
 
 // ImportNodesResult summarizes how many V2Ray nodes were imported.
 type ImportNodesResult struct {
+	Added   int            `json:"added"`
+	Profile config.Profile `json:"profile"`
+}
+
+// ImportTunnelsResult summarizes how many SSH tunnels were imported from ~/.ssh/config.
+type ImportTunnelsResult struct {
 	Added   int            `json:"added"`
 	Profile config.Profile `json:"profile"`
 }
@@ -39,6 +47,7 @@ type SystemInfo struct {
 	WintunFound      bool   `json:"wintunFound"`
 	XrayFound        bool   `json:"xrayFound"`
 	AutoStartEnabled bool   `json:"autoStartEnabled"`
+	SystemProxyMode  string `json:"systemProxyMode"`
 	ProfilePath      string `json:"profilePath"`
 	Intercepting     bool   `json:"intercepting"`
 }
@@ -62,6 +71,7 @@ type Service struct {
 	wailsMode     bool
 	eventSub      chan monitor.Event
 	quitHandler   func()
+	showHandler   func()
 	startedHidden bool
 	updating      bool
 }
@@ -101,10 +111,40 @@ func NewService(profilePath string) (*Service, error) {
 	})
 
 	s.v2rayMgr = v2ray.NewManager(profile.V2Ray, directDialer, hub)
+	s.tunnelMgr.SetUpstreamResolver(func(upstreamType, upstreamID string) proxy.Dialer {
+		switch upstreamType {
+		case "v2ray":
+			return s.v2rayMgr
+		case "proxy":
+			prof := s.store.Get()
+			for _, px := range prof.Proxies {
+				if px.ID == upstreamID {
+					d, err := proxy.NewDialerFromConfig(px, s.directDialer)
+					if err == nil {
+						return d
+					}
+				}
+			}
+		case "tunnel":
+			if upstreamID != "" {
+				return &tunnelHopDialer{mgr: s.tunnelMgr, tunnelID: upstreamID}
+			}
+		}
+		return nil
+	})
 	s.handler = relay.NewHandler(profile, ruleEngine, directDialer, s.tunnelMgr, s.v2rayMgr, dnsCache, fakeIPs, hub)
 	s.interceptor = interceptor.NewWintunInterceptor(profile, s.handler, directDialer, hub)
 
 	return s, nil
+}
+
+type tunnelHopDialer struct {
+	mgr      *tunnel.Manager
+	tunnelID string
+}
+
+func (d *tunnelHopDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.mgr.DialContext(ctx, d.tunnelID, network, addr)
 }
 
 // Hub returns the underlying monitoring hub.
@@ -117,6 +157,23 @@ func (s *Service) SetQuitHandler(fn func()) {
 	s.mu.Lock()
 	s.quitHandler = fn
 	s.mu.Unlock()
+}
+
+// SetShowHandler registers the callback used to bring the main desktop window to the foreground.
+func (s *Service) SetShowHandler(fn func()) {
+	s.mu.Lock()
+	s.showHandler = fn
+	s.mu.Unlock()
+}
+
+// ShowWindow invokes the registered desktop show callback (used by single-instance wakeup).
+func (s *Service) ShowWindow() {
+	s.mu.Lock()
+	fn := s.showHandler
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // SetStartedHidden records whether the app was launched with --minimized so updates preserve it.
@@ -159,8 +216,10 @@ func (s *Service) Startup(ctx context.Context, wailsMode bool) {
 		}
 	}
 
-	// Start background profile.yaml hot-reload watcher & optional update check
+	// Start background profile.yaml hot-reload watcher, failover monitor, sub scheduler & optional update check
 	go s.watchProfileLoop(runCtx)
+	go s.v2rayFailoverLoop(runCtx)
+	go s.subAutoRefreshLoop(runCtx)
 	go s.autoCheckUpdateOnce(runCtx)
 
 	// Push live events to Wails frontend when running in desktop mode
@@ -200,6 +259,9 @@ func (s *Service) Shutdown(ctx context.Context) {
 		cancel()
 	}
 	_ = s.interceptor.Stop()
+	if s.store.Get().General.SystemProxyMode != "" && s.store.Get().General.SystemProxyMode != sysproxy.ModeOff {
+		_ = sysproxy.Apply(sysproxy.ModeOff, "", "")
+	}
 	_ = s.v2rayMgr.Stop()
 	s.tunnelMgr.StopAll()
 	s.hub.Close()
@@ -214,6 +276,7 @@ func (s *Service) GetSystemInfo() SystemInfo {
 		WintunFound:      hasWintunDLL(),
 		XrayFound:        v2ray.FindCorePath(p.V2Ray.CorePath) != "",
 		AutoStartEnabled: autostart.IsEnabled(),
+		SystemProxyMode:  sysproxy.CurrentMode(),
 		ProfilePath:      s.store.Path(),
 		Intercepting:     s.interceptor.Running(),
 	}
@@ -415,6 +478,81 @@ func (s *Service) ImportSSHFile() (config.TunnelConfig, error) {
 		return config.TunnelConfig{}, err
 	}
 	return tunnel.ParseSSHFile(path)
+}
+
+// ImportOpenSSHConfig imports Host definitions from ~/.ssh/config (or a selected SSH config file).
+func (s *Service) ImportOpenSSHConfig(customPath string) (ImportTunnelsResult, error) {
+	parsed, err := tunnel.ParseOpenSSHConfigFile(customPath)
+	if err != nil {
+		return ImportTunnelsResult{}, err
+	}
+	p, err := s.store.Update(func(prof *config.Profile) error {
+		existing := make(map[string]bool, len(prof.Tunnels))
+		for _, t := range prof.Tunnels {
+			existing[t.Name] = true
+		}
+		added := 0
+		for _, item := range parsed {
+			if existing[item.Name] {
+				continue
+			}
+			item.ID = "tunnel-" + uuid.NewString()[:8]
+			prof.Tunnels = append(prof.Tunnels, item)
+			added++
+		}
+		if added == 0 {
+			return fmt.Errorf("~/.ssh/config 中的所有 Host 条目均已存在")
+		}
+		return nil
+	})
+	if err != nil {
+		return ImportTunnelsResult{}, err
+	}
+	s.applyProfile(p, false)
+	s.hub.Log("info", "tunnel", "已从 OpenSSH config 导入 %d 条隧道配置", len(parsed))
+	return ImportTunnelsResult{Added: len(parsed), Profile: p}, nil
+}
+
+// CheckTunnelPortConflicts checks whether any -D or -L local port of tunnelID is occupied by another process.
+func (s *Service) CheckTunnelPortConflicts(tunnelID string) []tunnel.PortConflict {
+	p := s.store.Get()
+	for _, t := range p.Tunnels {
+		if t.ID == tunnelID {
+			return tunnel.CheckPortConflicts(t)
+		}
+	}
+	return []tunnel.PortConflict{}
+}
+
+// StartTunnelGroup connects all enabled tunnels belonging to the specified group.
+func (s *Service) StartTunnelGroup(group string) error {
+	p := s.store.Get()
+	count := 0
+	for _, t := range p.Tunnels {
+		if t.Enabled && t.Group == group {
+			_ = s.tunnelMgr.Start(t.ID)
+			count++
+		}
+	}
+	if count == 0 {
+		return fmt.Errorf("分组 %q 下没有已启用的隧道", group)
+	}
+	s.hub.Log("info", "tunnel", "已批量启动分组 [%s] 下的 %d 条 SSH 隧道", group, count)
+	return nil
+}
+
+// StopTunnelGroup disconnects all tunnels belonging to the specified group.
+func (s *Service) StopTunnelGroup(group string) error {
+	p := s.store.Get()
+	count := 0
+	for _, t := range p.Tunnels {
+		if t.Group == group {
+			_ = s.tunnelMgr.Stop(t.ID)
+			count++
+		}
+	}
+	s.hub.Log("info", "tunnel", "已批量断开分组 [%s] 下的 %d 条 SSH 隧道", group, count)
+	return nil
 }
 
 // PickFile opens a native Windows file picker via Wails runtime.
@@ -629,6 +767,29 @@ func (s *Service) SaveV2RaySettings(autoStart bool, corePath, localSocksAddr, lo
 	return p, nil
 }
 
+// SaveV2RayFailoverSettings configures automatic health probing and failover for V2Ray nodes.
+func (s *Service) SaveV2RayFailoverSettings(autoFailover bool, intervalSec int, testURL string) (config.Profile, error) {
+	if intervalSec < 15 {
+		intervalSec = 15
+	}
+	p, err := s.store.Update(func(prof *config.Profile) error {
+		prof.V2Ray.AutoFailover = autoFailover
+		prof.V2Ray.FailoverIntervalSec = intervalSec
+		prof.V2Ray.LatencyTestURL = testURL
+		return nil
+	})
+	if err != nil {
+		return config.Profile{}, err
+	}
+	s.v2rayMgr.UpdateConfig(p.V2Ray)
+	if autoFailover {
+		s.hub.Log("info", "v2ray", "已开启 V2Ray 自动故障转移（每 %ds 探测 %s）", intervalSec, p.V2Ray.LatencyTestURL)
+	} else {
+		s.hub.Log("info", "v2ray", "已关闭 V2Ray 自动故障转移")
+	}
+	return p, nil
+}
+
 // SaveV2RayNode adds or updates a V2Ray node.
 func (s *Service) SaveV2RayNode(node config.V2RayNode) (config.Profile, error) {
 	if node.ID == "" {
@@ -680,12 +841,13 @@ func (s *Service) DeleteV2RayNode(id string) (config.Profile, error) {
 	return p, nil
 }
 
-// ImportV2RayLinks parses share URIs (vmess/vless/trojan/ss) or Base64 text and appends nodes.
+// ImportV2RayLinks parses share URIs (vmess/vless/trojan/ss), Base64 text, Clash YAML, or Xray JSON and appends nodes.
 func (s *Service) ImportV2RayLinks(raw string) (ImportNodesResult, error) {
 	nodes, err := v2ray.ParseShareLinks(raw)
 	if err != nil {
-		// Also try Xray JSON if user pasted config.json content
-		if jNodes, jerr := v2ray.ParseXrayJSON([]byte(raw)); jerr == nil {
+		if cNodes, cerr := v2ray.ParseClashYAML([]byte(raw)); cerr == nil {
+			nodes = cNodes
+		} else if jNodes, jerr := v2ray.ParseXrayJSON([]byte(raw)); jerr == nil {
 			nodes = jNodes
 		} else {
 			return ImportNodesResult{}, err
@@ -819,6 +981,7 @@ func (s *Service) RefreshV2RaySubscription(id string) (ImportNodesResult, error)
 		s.hub.Log("error", "v2ray", "更新订阅 [%s] 失败: %v", target.Name, err)
 		return ImportNodesResult{}, err
 	}
+	nodes = filterAndDedupNodes(nodes, target.FilterExclude)
 	for i := range nodes {
 		nodes[i].SubID = target.ID
 	}
@@ -1037,6 +1200,120 @@ func (s *Service) TestAllV2RayNodes() map[string]proxy.CheckResult {
 	}
 	wg.Wait()
 	return results
+}
+
+// TestV2RayNodeReal runs an end-to-end HTTP 204 latency probe through an ephemeral xray.exe for one node.
+func (s *Service) TestV2RayNodeReal(id string) proxy.CheckResult {
+	p := s.store.Get()
+	for _, n := range p.V2Ray.Nodes {
+		if n.ID == id {
+			return s.v2rayMgr.TestNodeRealLatency(context.Background(), n, p.V2Ray.LatencyTestURL)
+		}
+	}
+	return proxy.CheckResult{OK: false, Error: "未找到节点"}
+}
+
+// TestAllV2RayNodesReal measures real HTTP 204 proxy latency across all nodes (concurrency capped at 4).
+func (s *Service) TestAllV2RayNodesReal() map[string]proxy.CheckResult {
+	p := s.store.Get()
+	results := make(map[string]proxy.CheckResult, len(p.V2Ray.Nodes))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+
+	for _, n := range p.V2Ray.Nodes {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(node config.V2RayNode) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			res := s.v2rayMgr.TestNodeRealLatency(context.Background(), node, p.V2Ray.LatencyTestURL)
+			mu.Lock()
+			results[node.ID] = res
+			mu.Unlock()
+		}(n)
+	}
+	wg.Wait()
+	return results
+}
+
+// SelectFastestV2RayNode probes all nodes via real HTTP 204 latency and activates the fastest healthy one.
+func (s *Service) SelectFastestV2RayNode() (config.Profile, error) {
+	results := s.TestAllV2RayNodesReal()
+	var bestID string
+	bestLatency := int64(1<<62 - 1)
+	for id, res := range results {
+		if res.OK && res.LatencyMs >= 0 && res.LatencyMs < bestLatency {
+			bestLatency = res.LatencyMs
+			bestID = id
+		}
+	}
+	if bestID == "" {
+		return s.GetProfile(), fmt.Errorf("未检测到真连接可用的 V2Ray 节点")
+	}
+	prof, err := s.StartV2Ray(bestID)
+	if err != nil {
+		return prof, err
+	}
+	s.hub.Log("info", "v2ray", "已自动优选最快节点 [%s] (真连接 %dms)", s.v2rayMgr.ActiveNodeName(), bestLatency)
+	s.emitProfileUpdated(prof)
+	return prof, nil
+}
+
+func (s *Service) v2rayFailoverLoop(ctx context.Context) {
+	consecutiveFails := 0
+	for {
+		p := s.store.Get()
+		interval := time.Duration(p.V2Ray.FailoverIntervalSec) * time.Second
+		if interval < 15*time.Second {
+			interval = 60 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
+		}
+
+		p = s.store.Get()
+		if !p.V2Ray.AutoFailover || !s.v2rayMgr.Running() || len(p.V2Ray.Nodes) < 2 {
+			consecutiveFails = 0
+			continue
+		}
+		res := s.v2rayMgr.ProbeActiveHealth(ctx, p.V2Ray.LatencyTestURL)
+		if res.OK {
+			consecutiveFails = 0
+			continue
+		}
+		consecutiveFails++
+		s.hub.Log("warn", "v2ray", "当前节点健康探测失败 (%d/2): %s", consecutiveFails, res.Error)
+		if consecutiveFails < 2 {
+			continue
+		}
+		consecutiveFails = 0
+		s.hub.Log("warn", "v2ray", "触发自动故障转移，正在寻找最快可用备用节点...")
+
+		activeID := p.V2Ray.ActiveNodeID
+		var bestID string
+		bestLatency := int64(1<<62 - 1)
+		for _, node := range p.V2Ray.Nodes {
+			if node.ID == activeID {
+				continue
+			}
+			probe := s.v2rayMgr.TestNodeRealLatency(ctx, node, p.V2Ray.LatencyTestURL)
+			if probe.OK && probe.LatencyMs >= 0 && probe.LatencyMs < bestLatency {
+				bestLatency = probe.LatencyMs
+				bestID = node.ID
+			}
+		}
+		if bestID != "" {
+			if nextProf, err := s.StartV2Ray(bestID); err == nil {
+				s.hub.Log("info", "v2ray", "自动故障转移成功：已切换至 [%s] (%dms)", s.v2rayMgr.ActiveNodeName(), bestLatency)
+				s.emitProfileUpdated(nextProf)
+			}
+		} else {
+			s.hub.Log("error", "v2ray", "自动故障转移未找到其他可用节点")
+		}
+	}
 }
 
 func (s *Service) applyProfile(p config.Profile, autoStartTunnels bool) {

@@ -43,13 +43,21 @@ var (
 	procEmptyClipboard   = user32.NewProc("EmptyClipboard")
 	procSetClipboardData = user32.NewProc("SetClipboardData")
 	procCloseClipboard   = user32.NewProc("CloseClipboard")
+	procRegisterHotKey   = user32.NewProc("RegisterHotKey")
+	procUnregisterHotKey = user32.NewProc("UnregisterHotKey")
 	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
 )
 
 const (
 	wmDestroy      = 0x0002
 	wmCommand      = 0x0111
+	wmHotKey       = 0x0312
 	wmUser         = 0x0400
+	modAlt         = 0x0001
+	modControl     = 0x0002
+	modNoRepeat    = 0x4000
+	hotkeyToggleID = 1
+	vkKeyP         = 0x50
 	wmTrayIcon     = wmUser + 1
 	wmLButtonUp    = 0x0202
 	wmLButtonDbl   = 0x0203
@@ -78,6 +86,9 @@ const (
 	menuIDPresetGlobalV2Ray = 1011
 	menuIDPresetRulesOnly   = 1012
 	menuIDPresetDirect      = 1013
+	menuIDSysProxyOff       = 1014
+	menuIDSysProxyGlobal    = 1015
+	menuIDSysProxyPAC       = 1016
 	menuIDV2RayStop         = 1020
 	menuIDRefreshSubs       = 1021
 	menuIDCopyTermProxy     = 1022
@@ -151,12 +162,13 @@ type TunnelMenuItem struct {
 
 // MenuState is dynamically queried right before opening the tray context menu.
 type MenuState struct {
-	Intercepting  bool
-	AutoStart     bool
-	RoutingPreset string // bypass_cn | global_v2ray | rules_only | direct
-	V2RayRunning  bool
-	V2RayNodes    []NodeMenuItem
-	Tunnels       []TunnelMenuItem
+	Intercepting    bool
+	AutoStart       bool
+	SystemProxyMode string // off | global | pac
+	RoutingPreset   string // bypass_cn | global_v2ray | rules_only | direct
+	V2RayRunning    bool
+	V2RayNodes      []NodeMenuItem
+	Tunnels         []TunnelMenuItem
 }
 
 // Callbacks invoked from the Windows system tray context menu.
@@ -165,6 +177,7 @@ type Callbacks struct {
 	OnShow            func()
 	OnToggleIntercept func()
 	OnToggleAutoStart func(currentlyEnabled bool)
+	OnSelectSysProxy  func(mode string)
 	OnSelectPreset    func(preset string)
 	OnSelectV2RayNode func(nodeID string)
 	OnStopV2Ray       func()
@@ -265,6 +278,8 @@ func (t *Tray) run() {
 	t.mu.Unlock()
 
 	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	// Register global hotkey Ctrl+Alt+P to toggle interception from anywhere on Windows
+	_, _, _ = procRegisterHotKey.Call(hwnd, hotkeyToggleID, modControl|modAlt|modNoRepeat, vkKeyP)
 
 	var m msg
 	for {
@@ -276,6 +291,7 @@ func (t *Tray) run() {
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
 
+	_, _, _ = procUnregisterHotKey.Call(hwnd, hotkeyToggleID)
 	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 }
 
@@ -357,6 +373,26 @@ func (t *Tray) showContextMenu(hwnd uintptr) {
 		toggleLabel = "透明流量拦截：运行中（点击暂停）"
 	}
 	appendMenuItem(hMenu, toggleFlags, menuIDToggleIntercept, toggleLabel)
+
+	// Submenu 0: Windows System Proxy (WinINET / PAC — zero admin required)
+	hSysProxyMenu, _, _ := procCreatePopupMenu.Call()
+	if hSysProxyMenu != 0 {
+		addSP := func(id uintptr, mode, label string) {
+			f := uintptr(mfString)
+			if st.SystemProxyMode == mode || (mode == "off" && st.SystemProxyMode == "") {
+				f |= mfChecked
+			}
+			appendMenuItem(hSysProxyMenu, f, id, label)
+		}
+		addSP(menuIDSysProxyOff, "off", "清除系统代理")
+		addSP(menuIDSysProxyGlobal, "global", "自动配置系统代理 (WinINET)")
+		addSP(menuIDSysProxyPAC, "pac", "PAC 自动分流模式")
+		spShort := map[string]string{"off": "已关闭", "global": "全局", "pac": "PAC"}[st.SystemProxyMode]
+		if spShort == "" {
+			spShort = "已关闭"
+		}
+		appendMenuItem(hMenu, mfString|mfPopup, hSysProxyMenu, "系统代理 ["+spShort+"]")
+	}
 	appendMenuItem(hMenu, mfSeparator, 0, "")
 
 	// Submenu 1: Routing Mode (路由)
@@ -527,6 +563,18 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				if t.cb.OnToggleIntercept != nil {
 					go t.cb.OnToggleIntercept()
 				}
+			case cmd == menuIDSysProxyOff:
+				if t.cb.OnSelectSysProxy != nil {
+					go t.cb.OnSelectSysProxy("off")
+				}
+			case cmd == menuIDSysProxyGlobal:
+				if t.cb.OnSelectSysProxy != nil {
+					go t.cb.OnSelectSysProxy("global")
+				}
+			case cmd == menuIDSysProxyPAC:
+				if t.cb.OnSelectSysProxy != nil {
+					go t.cb.OnSelectSysProxy("pac")
+				}
 			case cmd == menuIDPresetBypassCN:
 				if t.cb.OnSelectPreset != nil {
 					go t.cb.OnSelectPreset("bypass_cn")
@@ -586,6 +634,11 @@ func trayWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 					go t.cb.OnToggleTunnel(tun.ID, tun.Connected)
 				}
 			}
+		}
+		return 0
+	case wmHotKey:
+		if wParam == hotkeyToggleID && t != nil && t.cb.OnToggleIntercept != nil {
+			go t.cb.OnToggleIntercept()
 		}
 		return 0
 	case wmDestroy:

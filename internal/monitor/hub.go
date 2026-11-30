@@ -48,10 +48,11 @@ type TunnelStatus struct {
 	Host           string     `json:"host"`
 	Port           int        `json:"port"`
 	Username       string     `json:"username"`
-	State          string     `json:"state"` // disconnected | connecting | connected | reconnecting | error
-	LocalSocksAddr string     `json:"localSocksAddr,omitempty"`
-	ActiveForwards []string   `json:"activeForwards,omitempty"`
-	ConnectedAt    *time.Time `json:"connectedAt,omitempty"`
+	State                string     `json:"state"` // disconnected | connecting | connected | reconnecting | error
+	LocalSocksAddr       string     `json:"localSocksAddr,omitempty"`
+	ActiveForwards       []string   `json:"activeForwards,omitempty"`
+	ActiveRemoteForwards []string   `json:"activeRemoteForwards,omitempty"`
+	ConnectedAt          *time.Time `json:"connectedAt,omitempty"`
 	ReconnectCount int        `json:"reconnectCount"`
 	ActiveChannels int64      `json:"activeChannels"`
 	BytesSent      int64      `json:"bytesSent"`
@@ -91,12 +92,29 @@ type TrafficStats struct {
 	V2RayRunning      bool  `json:"v2rayRunning"`
 }
 
+// SpeedPoint is one 1-second sample of global upload/download throughput.
+type SpeedPoint struct {
+	Timestamp int64 `json:"ts"`
+	Tx        int64 `json:"tx"`
+	Rx        int64 `json:"rx"`
+}
+
+// ProcessTrafficStat summarizes cumulative connections and bytes per process name.
+type ProcessTrafficStat struct {
+	ProcessName string `json:"processName"`
+	Connections int64  `json:"connections"`
+	BytesSent   int64  `json:"bytesSent"`
+	BytesRecv   int64  `json:"bytesRecv"`
+}
+
 // Snapshot is pushed periodically to WebSocket / Wails UI subscribers.
 type Snapshot struct {
-	Stats       TrafficStats     `json:"stats"`
-	Connections []ConnectionInfo `json:"connections"`
-	Tunnels     []TunnelStatus   `json:"tunnels"`
-	V2Ray       V2RayStatus      `json:"v2ray"`
+	Stats        TrafficStats         `json:"stats"`
+	Connections  []ConnectionInfo     `json:"connections"`
+	Tunnels      []TunnelStatus       `json:"tunnels"`
+	V2Ray        V2RayStatus          `json:"v2ray"`
+	SpeedHistory []SpeedPoint         `json:"speedHistory,omitempty"`
+	TopProcesses []ProcessTrafficStat `json:"topProcesses,omitempty"`
 }
 
 // Event is an envelope pushed over the real-time event stream.
@@ -112,11 +130,13 @@ type Hub struct {
 	nextLogID    atomic.Int64
 	intercepting atomic.Bool
 
-	active  map[int64]*ConnectionInfo
-	history []ConnectionInfo
-	logs    []LogEntry
-	tunnels map[string]TunnelStatus
-	v2ray   V2RayStatus
+	active       map[int64]*ConnectionInfo
+	history      []ConnectionInfo
+	logs         []LogEntry
+	tunnels      map[string]TunnelStatus
+	v2ray        V2RayStatus
+	speedHistory []SpeedPoint
+	procStats    map[string]*ProcessTrafficStat
 
 	totalConns   atomic.Int64
 	blockedCount atomic.Int64
@@ -134,12 +154,14 @@ type Hub struct {
 // NewHub creates and starts the monitoring hub.
 func NewHub() *Hub {
 	h := &Hub{
-		active:      make(map[int64]*ConnectionInfo),
-		history:     make([]ConnectionInfo, 0, 200),
-		logs:        make([]LogEntry, 0, 1000),
-		tunnels:     make(map[string]TunnelStatus),
-		subscribers: make(map[chan Event]struct{}),
-		stopCh:      make(chan struct{}),
+		active:       make(map[int64]*ConnectionInfo),
+		history:      make([]ConnectionInfo, 0, 200),
+		logs:         make([]LogEntry, 0, 1000),
+		tunnels:      make(map[string]TunnelStatus),
+		speedHistory: make([]SpeedPoint, 0, 60),
+		procStats:    make(map[string]*ProcessTrafficStat),
+		subscribers:  make(map[chan Event]struct{}),
+		stopCh:       make(chan struct{}),
 	}
 	go h.metricsLoop()
 	return h
@@ -265,6 +287,14 @@ func (h *Hub) StartConnection(info ConnectionInfo, cancel func()) int64 {
 
 	h.mu.Lock()
 	h.active[id] = &info
+	if info.ProcessName != "" {
+		ps, ok := h.procStats[info.ProcessName]
+		if !ok {
+			ps = &ProcessTrafficStat{ProcessName: info.ProcessName}
+			h.procStats[info.ProcessName] = ps
+		}
+		ps.Connections++
+	}
 	h.mu.Unlock()
 	return id
 }
@@ -301,6 +331,15 @@ func (h *Hub) AddConnectionTraffic(id int64, sent, recv int64) {
 	if c, ok := h.active[id]; ok {
 		c.BytesSent += sent
 		c.BytesRecv += recv
+		if c.ProcessName != "" {
+			ps, pok := h.procStats[c.ProcessName]
+			if !pok {
+				ps = &ProcessTrafficStat{ProcessName: c.ProcessName}
+				h.procStats[c.ProcessName] = ps
+			}
+			ps.BytesSent += sent
+			ps.BytesRecv += recv
+		}
 	}
 	h.mu.Unlock()
 }
@@ -412,7 +451,25 @@ func (h *Hub) Snapshot() Snapshot {
 		}
 	}
 	v2st := h.v2ray
+	speedHist := make([]SpeedPoint, len(h.speedHistory))
+	copy(speedHist, h.speedHistory)
+	topProcs := make([]ProcessTrafficStat, 0, len(h.procStats))
+	for _, ps := range h.procStats {
+		topProcs = append(topProcs, *ps)
+	}
 	h.mu.RUnlock()
+
+	sort.Slice(topProcs, func(i, j int) bool {
+		ti := topProcs[i].BytesSent + topProcs[i].BytesRecv
+		tj := topProcs[j].BytesSent + topProcs[j].BytesRecv
+		if ti != tj {
+			return ti > tj
+		}
+		return topProcs[i].Connections > topProcs[j].Connections
+	})
+	if len(topProcs) > 8 {
+		topProcs = topProcs[:8]
+	}
 
 	sort.Slice(conns, func(i, j int) bool {
 		if (conns[i].State == "active") != (conns[j].State == "active") {
@@ -437,9 +494,11 @@ func (h *Hub) Snapshot() Snapshot {
 			ConnectedTunnels:  connectedTunnels,
 			V2RayRunning:      v2st.Running,
 		},
-		Connections: conns,
-		Tunnels:     tunnels,
-		V2Ray:       v2st,
+		Connections:  conns,
+		Tunnels:      tunnels,
+		V2Ray:        v2st,
+		SpeedHistory: speedHist,
+		TopProcesses: topProcs,
 	}
 }
 
@@ -455,10 +514,24 @@ func (h *Hub) metricsLoop() {
 		case <-ticker.C:
 			curSent := h.totalSent.Load()
 			curRecv := h.totalRecv.Load()
-			h.txRate.Store(curSent - prevSent)
-			h.rxRate.Store(curRecv - prevRecv)
+			tx := curSent - prevSent
+			rx := curRecv - prevRecv
+			h.txRate.Store(tx)
+			h.rxRate.Store(rx)
 			prevSent = curSent
 			prevRecv = curRecv
+
+			h.mu.Lock()
+			if len(h.speedHistory) >= 60 {
+				copy(h.speedHistory, h.speedHistory[1:])
+				h.speedHistory = h.speedHistory[:59]
+			}
+			h.speedHistory = append(h.speedHistory, SpeedPoint{
+				Timestamp: time.Now().Unix(),
+				Tx:        tx,
+				Rx:        rx,
+			})
+			h.mu.Unlock()
 
 			h.broadcast(Event{Type: "snapshot", Payload: h.Snapshot()})
 		}

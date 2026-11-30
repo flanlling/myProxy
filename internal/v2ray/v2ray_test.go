@@ -83,3 +83,39 @@ func TestParseAndExportAllV2RayProtocols(t *testing.T) {
 		}
 	}
 }
+
+func TestParseClashYAML(t *testing.T) {
+	yml := `
+proxies:
+  - name: "US-Reality"
+    type: vless
+    server: 198.51.100.30
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    flow: xtls-rprx-vision
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: test-pubkey
+      short-id: ab12
+  - name: "JP-SS"
+    type: ss
+    server: 198.51.100.31
+    port: 8388
+    cipher: aes-256-gcm
+    password: secret
+`
+	nodes, err := ParseClashYAML([]byte(yml))
+	if err != nil {
+		t.Fatalf("ParseClashYAML failed: %v", err)
+	}
+	if len(nodes) != 2 {
+		t.Fatalf("expected 2 nodes, got %d", len(nodes))
+	}
+	if nodes[0].Protocol != "vless" || nodes[0].TLS != "reality" || nodes[0].PublicKey != "test-pubkey" || nodes[0].Flow != "xtls-rprx-vision" {
+		t.Fatalf("unexpected vless node: %+v", nodes[0])
+	}
+	if nodes[1].Protocol != "shadowsocks" || nodes[1].Security != "aes-256-gcm" || nodes[1].UUID != "secret" {
+		t.Fatalf("unexpected ss node: %+v", nodes[1])
+	}
+}

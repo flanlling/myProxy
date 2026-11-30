@@ -157,6 +157,48 @@ start /min powershell -WindowStyle Hidden -ExecutionPolicy Bypass -File "%~dp0SS
 	}
 }
 
+func TestParseOpenSSHConfigAndRemoteForward(t *testing.T) {
+	sshCfg := `
+Host *
+    ServerAliveInterval 45
+    User ops
+
+Host dev-bastion
+    HostName 198.51.100.40
+    Port 2222
+    IdentityFile ~/.ssh/dev.pem
+    DynamicForward 127.0.0.1:11080
+    LocalForward 5432 172.17.31.15:5432
+    RemoteForward 0.0.0.0:9090 127.0.0.1:3000
+`
+	tunnels, err := ParseOpenSSHConfig(sshCfg, `C:\Users\demo`)
+	if err != nil {
+		t.Fatalf("ParseOpenSSHConfig failed: %v", err)
+	}
+	if len(tunnels) != 1 {
+		t.Fatalf("expected 1 tunnel, got %d", len(tunnels))
+	}
+	got := tunnels[0]
+	if got.Name != "dev-bastion" || got.Host != "198.51.100.40" || got.Port != 2222 || got.Username != "ops" {
+		t.Fatalf("unexpected tunnel metadata: %+v", got)
+	}
+	if len(got.LocalForwards) != 1 || got.LocalForwards[0].LocalPort != 5432 {
+		t.Fatalf("unexpected local forwards: %+v", got.LocalForwards)
+	}
+	if len(got.RemoteForwards) != 1 || got.RemoteForwards[0].BindAddr != "0.0.0.0" || got.RemoteForwards[0].RemotePort != 9090 || got.RemoteForwards[0].LocalPort != 3000 {
+		t.Fatalf("unexpected remote forwards: %+v", got.RemoteForwards)
+	}
+
+	// Also verify -R CLI flag parsing
+	cmdCfg, err := ParseSSHCommand(`ssh -R 8888:127.0.0.1:3000 -N root@198.51.100.41`, "")
+	if err != nil {
+		t.Fatalf("ParseSSHCommand(-R) failed: %v", err)
+	}
+	if len(cmdCfg.RemoteForwards) != 1 || cmdCfg.RemoteForwards[0].RemotePort != 8888 || cmdCfg.RemoteForwards[0].LocalPort != 3000 {
+		t.Fatalf("unexpected CLI -R forward: %+v", cmdCfg.RemoteForwards)
+	}
+}
+
 func TestSSHTunnelEndToEndDirectAndLocalSOCKS5(t *testing.T) {
 	// 1. Generate client & host Ed25519 keys in temp dir
 	tmpDir := t.TempDir()

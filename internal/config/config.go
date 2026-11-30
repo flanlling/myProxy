@@ -35,14 +35,18 @@ type Profile struct {
 
 // V2RayConfig configures the integrated V2RayN-compatible Xray core, nodes, and subscriptions.
 type V2RayConfig struct {
-	AutoStart      bool                `yaml:"auto_start" json:"autoStart"`
-	CorePath       string              `yaml:"core_path,omitempty" json:"corePath"`
-	LocalSocksAddr string              `yaml:"local_socks_addr" json:"localSocksAddr"`
-	LocalHTTPAddr  string              `yaml:"local_http_addr" json:"localHttpAddr"`
-	ActiveNodeID   string              `yaml:"active_node_id,omitempty" json:"activeNodeId"`
-	BypassCN       bool                `yaml:"bypass_cn" json:"bypassCn"`
-	Nodes          []V2RayNode         `yaml:"nodes" json:"nodes"`
-	Subscriptions  []V2RaySubscription `yaml:"subscriptions" json:"subscriptions"`
+	AutoStart           bool                `yaml:"auto_start" json:"autoStart"`
+	CorePath            string              `yaml:"core_path,omitempty" json:"corePath"`
+	LocalSocksAddr      string              `yaml:"local_socks_addr" json:"localSocksAddr"`
+	LocalHTTPAddr       string              `yaml:"local_http_addr" json:"localHttpAddr"`
+	ActiveNodeID        string              `yaml:"active_node_id,omitempty" json:"activeNodeId"`
+	BypassCN            bool                `yaml:"bypass_cn" json:"bypassCn"`
+	AllowLAN            bool                `yaml:"allow_lan" json:"allowLan"`
+	AutoFailover        bool                `yaml:"auto_failover" json:"autoFailover"`
+	FailoverIntervalSec int                 `yaml:"failover_interval_sec" json:"failoverIntervalSec"`
+	LatencyTestURL      string              `yaml:"latency_test_url,omitempty" json:"latencyTestUrl"`
+	Nodes               []V2RayNode         `yaml:"nodes" json:"nodes"`
+	Subscriptions       []V2RaySubscription `yaml:"subscriptions" json:"subscriptions"`
 }
 
 // V2RayNode represents a V2RayN-compatible proxy node (VMess / VLESS / Trojan / Shadowsocks / Raw).
@@ -74,33 +78,52 @@ type V2RayNode struct {
 
 // V2RaySubscription stores a remote V2RayN subscription feed URL.
 type V2RaySubscription struct {
-	ID        string `yaml:"id" json:"id"`
-	Name      string `yaml:"name" json:"name"`
-	URL       string `yaml:"url" json:"url"`
-	Enabled   bool   `yaml:"enabled" json:"enabled"`
-	UpdatedAt string `yaml:"updated_at,omitempty" json:"updatedAt"`
-	NodeCount int    `yaml:"node_count" json:"nodeCount"`
+	ID              string `yaml:"id" json:"id"`
+	Name            string `yaml:"name" json:"name"`
+	URL             string `yaml:"url" json:"url"`
+	Enabled         bool   `yaml:"enabled" json:"enabled"`
+	AutoUpdateHours int    `yaml:"auto_update_hours,omitempty" json:"autoUpdateHours"`
+	FilterExclude   string `yaml:"filter_exclude,omitempty" json:"filterExclude"` // e.g. "过期|剩余流量|官网"
+	UpdatedAt       string `yaml:"updated_at,omitempty" json:"updatedAt"`
+	NodeCount       int    `yaml:"node_count" json:"nodeCount"`
+}
+
+// WebDAVSyncConfig configures E2E AES-256-GCM encrypted cloud profile synchronization over WebDAV.
+type WebDAVSyncConfig struct {
+	URL        string `yaml:"url,omitempty" json:"url"`
+	Username   string `yaml:"username,omitempty" json:"username"`
+	Password   string `yaml:"password,omitempty" json:"password"`
+	Passphrase string `yaml:"passphrase,omitempty" json:"passphrase"`
+	RemoteFile string `yaml:"remote_file,omitempty" json:"remoteFile"`
 }
 
 // GeneralConfig controls global interception, DNS, and UI behavior.
 type GeneralConfig struct {
-	LaunchAtStartup       bool   `yaml:"launch_at_startup" json:"launchAtStartup"`
-	HotReloadConfig       bool   `yaml:"hot_reload_config" json:"hotReloadConfig"`
-	AutoCheckUpdate       bool   `yaml:"auto_check_update" json:"autoCheckUpdate"`
-	AutoStartInterception bool   `yaml:"auto_start_interception" json:"autoStartInterception"`
-	AutoStartTunnels      bool   `yaml:"auto_start_tunnels" json:"autoStartTunnels"`
-	RouteMode             string `yaml:"route_mode" json:"routeMode"` // "rules" or "global"
-	TunName               string `yaml:"tun_name" json:"tunName"`
-	TunAddress            string `yaml:"tun_address" json:"tunAddress"`
-	TunMTU                int    `yaml:"tun_mtu" json:"tunMtu"`
-	BypassLAN             bool   `yaml:"bypass_lan" json:"bypassLan"`
-	DNSSniff              bool   `yaml:"dns_sniff" json:"dnsSniff"`
-	FakeIPEnabled         bool   `yaml:"fake_ip_enabled" json:"fakeIpEnabled"`
-	FakeIPCIDR            string `yaml:"fake_ip_cidr" json:"fakeIpCidr"`
-	UpstreamDNS           string `yaml:"upstream_dns" json:"upstreamDns"`
-	UIListenAddr          string `yaml:"ui_listen_addr" json:"uiListenAddr"`
-	MinimizeToTray        bool   `yaml:"minimize_to_tray" json:"minimizeToTray"`
-	LogLevel              string `yaml:"log_level" json:"logLevel"`
+	LaunchAtStartup       bool             `yaml:"launch_at_startup" json:"launchAtStartup"`
+	HotReloadConfig       bool             `yaml:"hot_reload_config" json:"hotReloadConfig"`
+	AutoCheckUpdate       bool             `yaml:"auto_check_update" json:"autoCheckUpdate"`
+	GlobalHotkeyEnabled   bool             `yaml:"global_hotkey_enabled" json:"globalHotkeyEnabled"`
+	SystemProxyMode       string           `yaml:"system_proxy_mode,omitempty" json:"systemProxyMode"` // "off" | "global" | "pac"
+	ActiveProfileName     string           `yaml:"active_profile_name,omitempty" json:"activeProfileName"`
+	AutoStartInterception bool             `yaml:"auto_start_interception" json:"autoStartInterception"`
+	AutoStartTunnels      bool             `yaml:"auto_start_tunnels" json:"autoStartTunnels"`
+	RouteMode             string           `yaml:"route_mode" json:"routeMode"` // "rules" or "global"
+	TunName               string           `yaml:"tun_name" json:"tunName"`
+	TunAddress            string           `yaml:"tun_address" json:"tunAddress"`
+	TunMTU                int              `yaml:"tun_mtu" json:"tunMtu"`
+	BypassLAN             bool             `yaml:"bypass_lan" json:"bypassLan"`
+	DNSSniff              bool             `yaml:"dns_sniff" json:"dnsSniff"`
+	FakeIPEnabled         bool             `yaml:"fake_ip_enabled" json:"fakeIpEnabled"`
+	FakeIPCIDR            string           `yaml:"fake_ip_cidr" json:"fakeIpCidr"`
+	UpstreamDNS           string           `yaml:"upstream_dns" json:"upstreamDns"`
+	DoHEnabled            bool             `yaml:"doh_enabled" json:"dohEnabled"`
+	DoHURL                string           `yaml:"doh_url,omitempty" json:"dohUrl"`
+	CustomHosts           string           `yaml:"custom_hosts,omitempty" json:"customHosts"`
+	DomainDNS             string           `yaml:"domain_dns,omitempty" json:"domainDns"`
+	UIListenAddr          string           `yaml:"ui_listen_addr" json:"uiListenAddr"`
+	MinimizeToTray        bool             `yaml:"minimize_to_tray" json:"minimizeToTray"`
+	LogLevel              string           `yaml:"log_level" json:"logLevel"`
+	WebDAV                WebDAVSyncConfig `yaml:"webdav,omitempty" json:"webdav"`
 }
 
 // PortForwardConfig configures a static SSH local port forward (-L [bind_addr:]local_port:remote_host:remote_port).
@@ -115,6 +138,7 @@ type PortForwardConfig struct {
 type TunnelConfig struct {
 	ID                   string              `yaml:"id" json:"id"`
 	Name                 string              `yaml:"name" json:"name"`
+	Group                string              `yaml:"group,omitempty" json:"group"`
 	Enabled              bool                `yaml:"enabled" json:"enabled"`
 	AutoConnect          bool                `yaml:"auto_connect" json:"autoConnect"`
 	Host                 string              `yaml:"host" json:"host"`
@@ -127,6 +151,9 @@ type TunnelConfig struct {
 	ExposeLocalSocks     bool                `yaml:"expose_local_socks" json:"exposeLocalSocks"`
 	LocalSocksAddr       string              `yaml:"local_socks_addr,omitempty" json:"localSocksAddr"`
 	LocalForwards        []PortForwardConfig `yaml:"local_forwards,omitempty" json:"localForwards"`
+	RemoteForwards       []PortForwardConfig `yaml:"remote_forwards,omitempty" json:"remoteForwards"`
+	UpstreamType         string              `yaml:"upstream_type,omitempty" json:"upstreamType"` // "" | "v2ray" | "proxy" | "tunnel"
+	UpstreamID           string              `yaml:"upstream_id,omitempty" json:"upstreamId"`
 	KeepaliveInterval    int                 `yaml:"keepalive_interval" json:"keepaliveInterval"` // seconds
 	KeepaliveMaxMissed   int                 `yaml:"keepalive_max_missed" json:"keepaliveMaxMissed"`
 	AutoReconnect        bool                `yaml:"auto_reconnect" json:"autoReconnect"`
@@ -239,6 +266,9 @@ func (p *Profile) Normalize() {
 	if p.General.UpstreamDNS == "" {
 		p.General.UpstreamDNS = "223.5.5.5:53"
 	}
+	if strings.TrimSpace(p.General.DoHURL) == "" {
+		p.General.DoHURL = "https://dns.alidns.com/dns-query"
+	}
 	if p.General.UIListenAddr == "" {
 		p.General.UIListenAddr = "127.0.0.1:17890"
 	}
@@ -250,6 +280,12 @@ func (p *Profile) Normalize() {
 	}
 	if p.V2Ray.LocalHTTPAddr == "" {
 		p.V2Ray.LocalHTTPAddr = "127.0.0.1:10809"
+	}
+	if p.V2Ray.FailoverIntervalSec <= 0 {
+		p.V2Ray.FailoverIntervalSec = 60
+	}
+	if strings.TrimSpace(p.V2Ray.LatencyTestURL) == "" {
+		p.V2Ray.LatencyTestURL = "https://www.gstatic.com/generate_204"
 	}
 	if p.V2Ray.Nodes == nil {
 		p.V2Ray.Nodes = []V2RayNode{}
@@ -292,6 +328,21 @@ func (p *Profile) Normalize() {
 				p.Tunnels[i].LocalForwards[j].BindAddr = strings.TrimSpace(p.Tunnels[i].LocalForwards[j].BindAddr)
 			}
 			p.Tunnels[i].LocalForwards[j].RemoteHost = strings.TrimSpace(p.Tunnels[i].LocalForwards[j].RemoteHost)
+		}
+		if p.Tunnels[i].RemoteForwards == nil {
+			p.Tunnels[i].RemoteForwards = []PortForwardConfig{}
+		}
+		for j := range p.Tunnels[i].RemoteForwards {
+			if strings.TrimSpace(p.Tunnels[i].RemoteForwards[j].BindAddr) == "" {
+				p.Tunnels[i].RemoteForwards[j].BindAddr = "127.0.0.1"
+			} else {
+				p.Tunnels[i].RemoteForwards[j].BindAddr = strings.TrimSpace(p.Tunnels[i].RemoteForwards[j].BindAddr)
+			}
+			if strings.TrimSpace(p.Tunnels[i].RemoteForwards[j].RemoteHost) == "" {
+				p.Tunnels[i].RemoteForwards[j].RemoteHost = "127.0.0.1"
+			} else {
+				p.Tunnels[i].RemoteForwards[j].RemoteHost = strings.TrimSpace(p.Tunnels[i].RemoteForwards[j].RemoteHost)
+			}
 		}
 	}
 	if p.Proxies == nil {
@@ -359,6 +410,8 @@ func (p Profile) Clone() Profile {
 	for i, t := range p.Tunnels {
 		t.LocalForwards = make([]PortForwardConfig, len(p.Tunnels[i].LocalForwards))
 		copy(t.LocalForwards, p.Tunnels[i].LocalForwards)
+		t.RemoteForwards = make([]PortForwardConfig, len(p.Tunnels[i].RemoteForwards))
+		copy(t.RemoteForwards, p.Tunnels[i].RemoteForwards)
 		cp.Tunnels[i] = t
 	}
 	cp.Proxies = make([]ProxyConfig, len(p.Proxies))

@@ -4,14 +4,31 @@ export interface SystemInfo {
   wintunFound: boolean;
   xrayFound: boolean;
   autoStartEnabled: boolean;
+  systemProxyMode?: 'off' | 'global' | 'pac';
   profilePath: string;
   intercepting: boolean;
+}
+
+export interface RunningProcess {
+  name: string;
+  count: number;
+}
+
+export interface WebDAVSyncConfig {
+  url: string;
+  username: string;
+  password: string;
+  passphrase: string;
+  remoteFile: string;
 }
 
 export interface GeneralConfig {
   launchAtStartup: boolean;
   hotReloadConfig: boolean;
   autoCheckUpdate: boolean;
+  globalHotkeyEnabled?: boolean;
+  systemProxyMode?: 'off' | 'global' | 'pac';
+  activeProfileName?: string;
   autoStartInterception: boolean;
   autoStartTunnels: boolean;
   routeMode: 'rules' | 'global';
@@ -23,9 +40,14 @@ export interface GeneralConfig {
   fakeIpEnabled: boolean;
   fakeIpCidr: string;
   upstreamDns: string;
+  dohEnabled?: boolean;
+  dohUrl?: string;
+  customHosts?: string;
+  domainDns?: string;
   uiListenAddr: string;
   minimizeToTray: boolean;
   logLevel: string;
+  webdav?: WebDAVSyncConfig;
 }
 
 export interface PortForwardConfig {
@@ -38,6 +60,7 @@ export interface PortForwardConfig {
 export interface TunnelConfig {
   id: string;
   name: string;
+  group?: string;
   enabled: boolean;
   autoConnect: boolean;
   host: string;
@@ -50,6 +73,9 @@ export interface TunnelConfig {
   exposeLocalSocks: boolean;
   localSocksAddr: string;
   localForwards: PortForwardConfig[];
+  remoteForwards?: PortForwardConfig[];
+  upstreamType?: '' | 'v2ray' | 'proxy' | 'tunnel';
+  upstreamId?: string;
   keepaliveInterval: number;
   keepaliveMaxMissed: number;
   autoReconnect: boolean;
@@ -99,6 +125,8 @@ export interface V2RaySubscription {
   name: string;
   url: string;
   enabled: boolean;
+  autoUpdateHours?: number;
+  filterExclude?: string;
   updatedAt?: string;
   nodeCount: number;
 }
@@ -110,6 +138,10 @@ export interface V2RayConfig {
   localHttpAddr: string;
   activeNodeId: string;
   bypassCn: boolean;
+  allowLan?: boolean;
+  autoFailover?: boolean;
+  failoverIntervalSec?: number;
+  latencyTestUrl?: string;
   nodes: V2RayNode[];
   subscriptions: V2RaySubscription[];
 }
@@ -192,6 +224,18 @@ export interface ConnectionInfo {
   lastError?: string;
 }
 
+export interface PortConflict {
+  port: number;
+  bindAddr: string;
+  pid: number;
+  processName: string;
+}
+
+export interface ImportTunnelsResult {
+  added: number;
+  profile: Profile;
+}
+
 export interface TunnelStatus {
   id: string;
   name: string;
@@ -201,6 +245,7 @@ export interface TunnelStatus {
   state: 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'error';
   localSocksAddr?: string;
   activeForwards?: string[];
+  activeRemoteForwards?: string[];
   connectedAt?: string;
   reconnectCount: number;
   activeChannels: number;
@@ -224,11 +269,39 @@ export interface TrafficStats {
   v2rayRunning: boolean;
 }
 
+export interface SpeedPoint {
+  ts: number;
+  tx: number;
+  rx: number;
+}
+
+export interface ProcessTrafficStat {
+  processName: string;
+  connections: number;
+  bytesSent: number;
+  bytesRecv: number;
+}
+
+export interface DiagnosticItem {
+  name: string;
+  status: 'ok' | 'warn' | 'error';
+  detail: string;
+  suggestion?: string;
+}
+
+export interface DiagnosticReport {
+  checkedAt: string;
+  summary: string;
+  items: DiagnosticItem[];
+}
+
 export interface Snapshot {
   stats: TrafficStats;
   connections: ConnectionInfo[];
   tunnels: TunnelStatus[];
   v2ray: V2RayStatus;
+  speedHistory?: SpeedPoint[];
+  topProcesses?: ProcessTrafficStat[];
 }
 
 export interface UpdateInfo {

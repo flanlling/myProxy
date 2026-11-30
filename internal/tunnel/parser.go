@@ -63,6 +63,27 @@ func ParseLocalForwardSpec(spec string) (config.PortForwardConfig, error) {
 	}, nil
 }
 
+// ParseRemoteForwardSpec parses an OpenSSH -R specification:
+//   - "remotePort:localHost:localPort"
+//   - "remoteBindAddr:remotePort:localHost:localPort"
+// Returned PortForwardConfig stores:
+//   BindAddr   = remote bind address (default "127.0.0.1")
+//   RemotePort = remote listen port on SSH server
+//   RemoteHost = local target host (e.g. "127.0.0.1")
+//   LocalPort  = local target port
+func ParseRemoteForwardSpec(spec string) (config.PortForwardConfig, error) {
+	fw, err := ParseLocalForwardSpec(spec)
+	if err != nil {
+		return config.PortForwardConfig{}, err
+	}
+	return config.PortForwardConfig{
+		BindAddr:   fw.BindAddr,
+		RemotePort: fw.LocalPort,
+		RemoteHost: fw.RemoteHost,
+		LocalPort:  fw.RemotePort,
+	}, nil
+}
+
 // ParseSSHCommand parses an OpenSSH command string, a PowerShell .ps1 script containing
 // an argument array (e.g. $tunnelArgs = @( "-L", ... )), or a .bat/.sh script containing ssh.
 // baseDir, if non-empty, is used to resolve relative private key paths (-i) and $PSScriptRoot / %~dp0.
@@ -93,6 +114,7 @@ func ParseSSHCommand(input string, baseDir string) (config.TunnelConfig, error) 
 		Port:               22,
 		AuthType:           config.AuthTypeKey,
 		LocalForwards:      []config.PortForwardConfig{},
+		RemoteForwards:     []config.PortForwardConfig{},
 		KeepaliveInterval:  60,
 		KeepaliveMaxMissed: 3,
 		AutoReconnect:      true,
@@ -143,6 +165,17 @@ func ParseSSHCommand(input string, baseDir string) (config.TunnelConfig, error) 
 			}
 			cfg.LocalForwards = append(cfg.LocalForwards, fw)
 
+		case arg == "-R" || strings.HasPrefix(arg, "-R"):
+			val, err := takeValue("-R")
+			if err != nil {
+				return config.TunnelConfig{}, err
+			}
+			rfw, err := ParseRemoteForwardSpec(val)
+			if err != nil {
+				return config.TunnelConfig{}, fmt.Errorf("无效的 -R 远程转发参数 %q: %w", val, err)
+			}
+			cfg.RemoteForwards = append(cfg.RemoteForwards, rfw)
+
 		case arg == "-p" || strings.HasPrefix(arg, "-p"):
 			val, err := takeValue("-p")
 			if err != nil {
@@ -176,7 +209,7 @@ func ParseSSHCommand(input string, baseDir string) (config.TunnelConfig, error) 
 			}
 			parseSSHOption(val, baseDir, &cfg)
 
-		case arg == "-F" || arg == "-J" || arg == "-R" || arg == "-W" || arg == "-b" || arg == "-c" || arg == "-m":
+		case arg == "-F" || arg == "-J" || arg == "-W" || arg == "-b" || arg == "-c" || arg == "-m":
 			// Known value-taking flags we skip cleanly
 			if i+1 < len(args) {
 				i++

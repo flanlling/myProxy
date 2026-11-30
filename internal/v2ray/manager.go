@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -286,6 +287,10 @@ func (m *Manager) DialContext(ctx context.Context, network, addr string) (net.Co
 	if !running {
 		return nil, errors.New("V2Ray 核心未运行，请先在 V2Ray 页面启动一个节点")
 	}
+	// Always dial loopback locally even when AllowLAN binds inbound to 0.0.0.0.
+	if h, p, err := net.SplitHostPort(socksAddr); err == nil && (h == "0.0.0.0" || h == "") {
+		socksAddr = net.JoinHostPort("127.0.0.1", p)
+	}
 	// Dial loopback directly (never bind loopback to physical NIC).
 	d := &proxy.SOCKS5Dialer{
 		ProxyAddr: socksAddr,
@@ -326,6 +331,158 @@ func (m *Manager) TestNodeLatency(ctx context.Context, node config.V2RayNode) pr
 		Target:    target,
 		Message:   fmt.Sprintf("%s TCP 连通 (%dms)", node.Name, latency),
 	}
+}
+
+// ProbeActiveHealth checks real HTTP 204 reachability through the currently running Xray SOCKS5 inbound.
+func (m *Manager) ProbeActiveHealth(ctx context.Context, testURL string) proxy.CheckResult {
+	if !m.Running() {
+		return proxy.CheckResult{OK: false, LatencyMs: -1, Error: "V2Ray 核心未运行"}
+	}
+	if strings.TrimSpace(testURL) == "" {
+		testURL = "https://www.gstatic.com/generate_204"
+	}
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	return httpProbeViaDialer(cctx, m, testURL)
+}
+
+// TestNodeRealLatency spawns a short-lived ephemeral xray.exe on a free loopback port,
+// routes an HTTP 204 request (e.g. https://www.gstatic.com/generate_204) through node,
+// measures real end-to-end latency, and immediately tears down the temporary process.
+func (m *Manager) TestNodeRealLatency(ctx context.Context, node config.V2RayNode, testURL string) proxy.CheckResult {
+	if strings.TrimSpace(testURL) == "" {
+		testURL = "https://www.gstatic.com/generate_204"
+	}
+	m.mu.Lock()
+	customCore := m.cfg.CorePath
+	m.mu.Unlock()
+
+	corePath := FindCorePath(customCore)
+	if corePath == "" {
+		return proxy.CheckResult{OK: false, LatencyMs: -1, Target: testURL, Error: "未找到 xray.exe 核心"}
+	}
+
+	port, err := pickFreeLoopbackPort()
+	if err != nil {
+		return proxy.CheckResult{OK: false, LatencyMs: -1, Target: testURL, Error: fmt.Sprintf("分配临时测速端口失败: %v", err)}
+	}
+	socksAddr := fmt.Sprintf("127.0.0.1:%d", port)
+	tmpCfg := config.V2RayConfig{
+		LocalSocksAddr: socksAddr,
+		LocalHTTPAddr:  "",
+		BypassCN:       false,
+	}
+	cfgBytes, err := GenerateXrayConfig(tmpCfg, node, false)
+	if err != nil {
+		return proxy.CheckResult{OK: false, LatencyMs: -1, Target: testURL, Error: fmt.Sprintf("生成测速配置失败: %v", err)}
+	}
+	tmpFile, err := os.CreateTemp("", "myproxifier-realping-*.json")
+	if err != nil {
+		return proxy.CheckResult{OK: false, LatencyMs: -1, Target: testURL, Error: err.Error()}
+	}
+	cfgPath := tmpFile.Name()
+	_, _ = tmpFile.Write(cfgBytes)
+	_ = tmpFile.Close()
+	defer os.Remove(cfgPath)
+
+	cmd := exec.Command(corePath, "run", "-c", cfgPath)
+	cmd.Dir = filepath.Dir(corePath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if err := cmd.Start(); err != nil {
+		return proxy.CheckResult{OK: false, LatencyMs: -1, Target: testURL, Error: fmt.Sprintf("启动临时 Xray 测速失败: %v", err)}
+	}
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}()
+
+	// Wait up to 2.5s for the ephemeral SOCKS5 listener to bind
+	ready := false
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return proxy.CheckResult{OK: false, LatencyMs: -1, Target: testURL, Error: "测速已取消"}
+		}
+		if c, derr := net.DialTimeout("tcp", socksAddr, 120*time.Millisecond); derr == nil {
+			_ = c.Close()
+			ready = true
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if !ready {
+		return proxy.CheckResult{OK: false, LatencyMs: -1, Target: testURL, Error: "临时 Xray 测速实例启动超时"}
+	}
+
+	s5 := &proxy.SOCKS5Dialer{
+		ProxyAddr: socksAddr,
+		Base:      proxy.NewDirectDialer(8 * time.Second),
+		Timeout:   8 * time.Second,
+	}
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	res := httpProbeViaDialer(cctx, s5, testURL)
+	if res.OK {
+		res.Message = fmt.Sprintf("%s 真连接 %dms", node.Name, res.LatencyMs)
+	}
+	return res
+}
+
+func httpProbeViaDialer(ctx context.Context, d proxy.Dialer, testURL string) proxy.CheckResult {
+	tr := &http.Transport{
+		DialContext:         d.DialContext,
+		TLSHandshakeTimeout: 6 * time.Second,
+		DisableKeepAlives:   true,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   8 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, testURL, nil)
+	if err != nil {
+		return proxy.CheckResult{OK: false, LatencyMs: -1, Target: testURL, Error: err.Error()}
+	}
+	req.Header.Set("User-Agent", "MyProxifier-RealPing")
+	start := time.Now()
+	resp, err := client.Do(req)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		return proxy.CheckResult{OK: false, LatencyMs: -1, Target: testURL, Error: err.Error()}
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+		return proxy.CheckResult{
+			OK:        true,
+			LatencyMs: latency,
+			Target:    testURL,
+			Message:   fmt.Sprintf("HTTP %d (%dms)", resp.StatusCode, latency),
+		}
+	}
+	return proxy.CheckResult{
+		OK:        false,
+		LatencyMs: latency,
+		Target:    testURL,
+		Error:     fmt.Sprintf("HTTP 状态码异常: %d", resp.StatusCode),
+	}
+}
+
+func pickFreeLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(portStr)
 }
 
 func (m *Manager) waitProcess(cmd *exec.Cmd, cfgFile string) {

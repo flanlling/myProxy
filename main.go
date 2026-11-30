@@ -22,6 +22,7 @@ import (
 
 	"myproxifier/internal/api"
 	"myproxifier/internal/app"
+	"myproxifier/internal/singleinstance"
 	"myproxifier/internal/tray"
 )
 
@@ -48,6 +49,14 @@ func main() {
 		runHeadless(svc, distFS)
 		return
 	}
+
+	// Prevent duplicate desktop instances; if already running, wake existing tray window and exit cleanly.
+	lock, acquired := singleinstance.Acquire("")
+	if !acquired {
+		singleinstance.WakeExisting(svc.GetProfile().General.UIListenAddr)
+		return
+	}
+	defer lock.Release()
 
 	runDesktop(svc, distFS, *minimized)
 }
@@ -81,7 +90,16 @@ func runDesktop(svc *app.Service, distFS fs.FS, startHidden bool) {
 	httpSrv := api.NewServer(addr, svc, distFS)
 	httpSrv.Start()
 
+	windowTitle := fmt.Sprintf("MyProxifier v%s - 透明代理 / V2Ray / SSH 隧道", app.AppVersion)
+
 	svc.SetStartedHidden(startHidden)
+	svc.SetShowHandler(func() {
+		if appCtx != nil {
+			wailsRuntime.WindowShow(appCtx)
+			wailsRuntime.WindowUnminimise(appCtx)
+			tray.ApplyWindowIcon(windowTitle)
+		}
+	})
 	svc.SetQuitHandler(func() {
 		forceQuit.Store(true)
 		if appCtx != nil {
@@ -90,8 +108,6 @@ func runDesktop(svc *app.Service, distFS fs.FS, startHidden bool) {
 			os.Exit(0)
 		}
 	})
-
-	windowTitle := fmt.Sprintf("MyProxifier v%s - 透明代理 / V2Ray / SSH 隧道", app.AppVersion)
 
 	err := wails.Run(&options.App{
 		Title:            windowTitle,
@@ -143,12 +159,13 @@ func runDesktop(svc *app.Service, distFS fs.FS, startHidden bool) {
 						})
 					}
 					return tray.MenuState{
-						Intercepting:  snap.Stats.Intercepting,
-						AutoStart:     svc.IsAutoStartEnabled(),
-						RoutingPreset: svc.GetRoutingPreset(),
-						V2RayRunning:  snap.V2Ray.Running,
-						V2RayNodes:    nodes,
-						Tunnels:       tuns,
+						Intercepting:    snap.Stats.Intercepting,
+						AutoStart:       svc.IsAutoStartEnabled(),
+						SystemProxyMode: svc.GetSystemProxyMode(),
+						RoutingPreset:   svc.GetRoutingPreset(),
+						V2RayRunning:    snap.V2Ray.Running,
+						V2RayNodes:      nodes,
+						Tunnels:         tuns,
 					}
 				},
 				OnShow: func() {
@@ -166,6 +183,13 @@ func runDesktop(svc *app.Service, distFS fs.FS, startHidden bool) {
 						wailsRuntime.EventsEmit(appCtx, "profile:updated", p)
 					} else if err != nil {
 						svc.Hub().Log("error", "system", "切换开机自启动失败: %v", err)
+					}
+				},
+				OnSelectSysProxy: func(mode string) {
+					if p, err := svc.SetSystemProxyMode(mode); err == nil && appCtx != nil {
+						wailsRuntime.EventsEmit(appCtx, "profile:updated", p)
+					} else if err != nil {
+						svc.Hub().Log("error", "system", "切换系统代理失败: %v", err)
 					}
 				},
 				OnSelectPreset: func(preset string) {

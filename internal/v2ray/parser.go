@@ -168,7 +168,13 @@ func FetchSubscription(ctx context.Context, subURL string, dialer proxy.Dialer) 
 	if err != nil {
 		return nil, fmt.Errorf("读取订阅内容失败: %w", err)
 	}
-	return ParseShareLinks(string(body))
+	if nodes, err := ParseShareLinks(string(body)); err == nil {
+		return nodes, nil
+	}
+	if nodes, err := ParseClashYAML(body); err == nil {
+		return nodes, nil
+	}
+	return ParseXrayJSON(body)
 }
 
 // ExportShareLink serializes a V2RayNode back into a V2RayN-compatible share URI.

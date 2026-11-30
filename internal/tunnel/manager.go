@@ -23,13 +23,28 @@ import (
 // FingerprintSaveFunc is invoked when TOFU records a new SSH host key fingerprint.
 type FingerprintSaveFunc func(tunnelID, fingerprint string)
 
+// UpstreamResolver returns a proxy.Dialer for an SSH tunnel's upstream proxy chain
+// (e.g. "v2ray", "proxy", or another "tunnel" for multi-hop ProxyJump).
+type UpstreamResolver func(upstreamType, upstreamID string) proxy.Dialer
+
 // Manager orchestrates all configured native SSH tunnels.
 type Manager struct {
-	mu          sync.RWMutex
-	tunnels     map[string]*sshTunnel
-	baseDialer  proxy.Dialer
-	hub         *monitor.Hub
-	onSaveFP    FingerprintSaveFunc
+	mu               sync.RWMutex
+	tunnels          map[string]*sshTunnel
+	baseDialer       proxy.Dialer
+	upstreamResolver UpstreamResolver
+	hub              *monitor.Hub
+	onSaveFP         FingerprintSaveFunc
+}
+
+// SetUpstreamResolver registers the resolver for SSH proxy chaining (V2Ray / Proxy / SSH ProxyJump).
+func (m *Manager) SetUpstreamResolver(fn UpstreamResolver) {
+	m.mu.Lock()
+	m.upstreamResolver = fn
+	for _, t := range m.tunnels {
+		t.setUpstreamResolver(fn)
+	}
+	m.mu.Unlock()
 }
 
 // NewManager creates an SSH tunnel manager.
@@ -69,7 +84,7 @@ func (m *Manager) Sync(configs []config.TunnelConfig, autoStart bool) {
 	for _, cfg := range configs {
 		existing, ok := m.tunnels[cfg.ID]
 		if !ok {
-			t := newSSHTunnel(cfg, m.baseDialer, m.hub, m.onSaveFP)
+			t := newSSHTunnel(cfg, m.baseDialer, m.upstreamResolver, m.hub, m.onSaveFP)
 			m.tunnels[cfg.ID] = t
 			t.publishStatus()
 			if autoStart && cfg.Enabled && cfg.AutoConnect {
@@ -162,7 +177,8 @@ func (m *Manager) TestTunnel(ctx context.Context, cfg config.TunnelConfig, targe
 	defer cancel()
 
 	start := time.Now()
-	client, fp, err := dialSSH(cctx, cfg, m.baseDialer, nil)
+	dialer := m.resolveDialerFor(cfg)
+	client, fp, err := dialSSH(cctx, cfg, dialer, nil)
 	if err != nil {
 		return proxy.CheckResult{
 			OK:        false,
@@ -195,19 +211,38 @@ func (m *Manager) TestTunnel(ctx context.Context, cfg config.TunnelConfig, targe
 	}
 }
 
-type sshTunnel struct {
-	mu             sync.RWMutex
-	cfg            config.TunnelConfig
-	baseDialer     proxy.Dialer
-	hub            *monitor.Hub
-	onSaveFP       FingerprintSaveFunc
+func (m *Manager) resolveDialerFor(cfg config.TunnelConfig) proxy.Dialer {
+	m.mu.RLock()
+	resolver := m.upstreamResolver
+	base := m.baseDialer
+	m.mu.RUnlock()
+	if cfg.UpstreamType != "" && resolver != nil {
+		if cfg.UpstreamType == "tunnel" && cfg.UpstreamID == cfg.ID {
+			return base
+		}
+		if d := resolver(cfg.UpstreamType, cfg.UpstreamID); d != nil {
+			return d
+		}
+	}
+	return base
+}
 
-	wantedRunning   bool
-	cancel          context.CancelFunc
-	client          *ssh.Client
-	socksServer     *proxy.SOCKS5Server
-	localForwarders []net.Listener
-	activeForwards  []string
+type sshTunnel struct {
+	mu               sync.RWMutex
+	cfg              config.TunnelConfig
+	baseDialer       proxy.Dialer
+	upstreamResolver UpstreamResolver
+	hub              *monitor.Hub
+	onSaveFP         FingerprintSaveFunc
+
+	wantedRunning        bool
+	cancel               context.CancelFunc
+	client               *ssh.Client
+	socksServer          *proxy.SOCKS5Server
+	localForwarders      []net.Listener
+	activeForwards       []string
+	remoteForwarders     []net.Listener
+	activeRemoteForwards []string
 
 	state          string
 	connectedAt    *time.Time
@@ -221,15 +256,38 @@ type sshTunnel struct {
 	bytesRecv      atomic.Int64
 }
 
-func newSSHTunnel(cfg config.TunnelConfig, base proxy.Dialer, hub *monitor.Hub, onSaveFP FingerprintSaveFunc) *sshTunnel {
+func newSSHTunnel(cfg config.TunnelConfig, base proxy.Dialer, resolver UpstreamResolver, hub *monitor.Hub, onSaveFP FingerprintSaveFunc) *sshTunnel {
 	return &sshTunnel{
-		cfg:         cfg,
-		baseDialer:  base,
-		hub:         hub,
-		onSaveFP:    onSaveFP,
-		state:       "disconnected",
-		fingerprint: cfg.KnownHostFingerprint,
+		cfg:              cfg,
+		baseDialer:       base,
+		upstreamResolver: resolver,
+		hub:              hub,
+		onSaveFP:         onSaveFP,
+		state:            "disconnected",
+		fingerprint:      cfg.KnownHostFingerprint,
 	}
+}
+
+func (t *sshTunnel) setUpstreamResolver(fn UpstreamResolver) {
+	t.mu.Lock()
+	t.upstreamResolver = fn
+	t.mu.Unlock()
+}
+
+func (t *sshTunnel) effectiveDialer(cfg config.TunnelConfig) proxy.Dialer {
+	t.mu.RLock()
+	resolver := t.upstreamResolver
+	base := t.baseDialer
+	t.mu.RUnlock()
+	if cfg.UpstreamType != "" && resolver != nil {
+		if cfg.UpstreamType == "tunnel" && cfg.UpstreamID == cfg.ID {
+			return base
+		}
+		if d := resolver(cfg.UpstreamType, cfg.UpstreamID); d != nil {
+			return d
+		}
+	}
+	return base
 }
 
 func (t *sshTunnel) getConfig() config.TunnelConfig {
@@ -260,7 +318,10 @@ func (t *sshTunnel) configChanged(next config.TunnelConfig) bool {
 		c.Password != next.Password ||
 		c.ExposeLocalSocks != next.ExposeLocalSocks ||
 		c.LocalSocksAddr != next.LocalSocksAddr ||
+		c.UpstreamType != next.UpstreamType ||
+		c.UpstreamID != next.UpstreamID ||
 		localForwardsChanged(c.LocalForwards, next.LocalForwards) ||
+		localForwardsChanged(c.RemoteForwards, next.RemoteForwards) ||
 		c.KeepaliveInterval != next.KeepaliveInterval ||
 		c.HostKeyPolicy != next.HostKeyPolicy
 }
@@ -319,6 +380,9 @@ func (t *sshTunnel) stop() {
 	forwarders := t.localForwarders
 	t.localForwarders = nil
 	t.activeForwards = nil
+	rforwarders := t.remoteForwarders
+	t.remoteForwarders = nil
+	t.activeRemoteForwards = nil
 	t.state = "disconnected"
 	t.connectedAt = nil
 	t.lastError = ""
@@ -329,6 +393,9 @@ func (t *sshTunnel) stop() {
 		cancel()
 	}
 	for _, ln := range forwarders {
+		_ = ln.Close()
+	}
+	for _, ln := range rforwarders {
 		_ = ln.Close()
 	}
 	if socks != nil {
@@ -374,7 +441,7 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 		t.publishStatus()
 
 		start := time.Now()
-		client, fp, err := dialSSH(ctx, cfg, t.baseDialer, func(newFP string) {
+		client, fp, err := dialSSH(ctx, cfg, t.effectiveDialer(cfg), func(newFP string) {
 			t.mu.Lock()
 			t.cfg.KnownHostFingerprint = newFP
 			t.fingerprint = newFP
@@ -442,11 +509,15 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 		}
 
 		localForwarders, activeForwards := t.startLocalForwards(ctx, cfg)
+		remoteForwarders, activeRemoteForwards := t.startRemoteForwards(ctx, client, cfg)
 
 		t.mu.Lock()
 		if ctx.Err() != nil {
 			t.mu.Unlock()
 			for _, ln := range localForwarders {
+				_ = ln.Close()
+			}
+			for _, ln := range remoteForwarders {
 				_ = ln.Close()
 			}
 			if localSocks != nil {
@@ -458,6 +529,8 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 		t.socksServer = localSocks
 		t.localForwarders = localForwarders
 		t.activeForwards = activeForwards
+		t.remoteForwarders = remoteForwarders
+		t.activeRemoteForwards = activeRemoteForwards
 		t.state = "connected"
 		t.connectedAt = &now
 		t.latencyMs = latency
@@ -472,7 +545,10 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 			parts = append(parts, fmt.Sprintf("本地 SOCKS5: %s", boundAddr))
 		}
 		if len(activeForwards) > 0 {
-			parts = append(parts, fmt.Sprintf("本地端口转发 (-L): %d/%d 个就绪", len(activeForwards), len(cfg.LocalForwards)))
+			parts = append(parts, fmt.Sprintf("本地转发(-L): %d/%d", len(activeForwards), len(cfg.LocalForwards)))
+		}
+		if len(activeRemoteForwards) > 0 {
+			parts = append(parts, fmt.Sprintf("远程转发(-R): %d/%d", len(activeRemoteForwards), len(cfg.RemoteForwards)))
 		}
 		if len(parts) > 0 {
 			t.log("info", "SSH 隧道 [%s] 已连接 (%dms)，%s", cfg.Name, latency, strings.Join(parts, "；"))
@@ -483,7 +559,7 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 		// Run keepalive + wait until disconnection
 		reason := t.watchConnection(ctx, client, cfg)
 
-		// Clean up broken client & local listeners before reconnecting
+		// Clean up broken client & local/remote listeners before reconnecting
 		t.mu.Lock()
 		if t.client == client {
 			t.client = nil
@@ -495,9 +571,16 @@ func (t *sshTunnel) runLoop(ctx context.Context) {
 			t.localForwarders = nil
 			t.activeForwards = nil
 		}
+		if len(t.remoteForwarders) > 0 {
+			t.remoteForwarders = nil
+			t.activeRemoteForwards = nil
+		}
 		t.connectedAt = nil
 		t.mu.Unlock()
 		for _, ln := range localForwarders {
+			_ = ln.Close()
+		}
+		for _, ln := range remoteForwarders {
 			_ = ln.Close()
 		}
 		if localSocks != nil {
@@ -675,6 +758,77 @@ func (t *sshTunnel) serveLocalForward(ctx context.Context, ln net.Listener, targ
 	}
 }
 
+func (t *sshTunnel) startRemoteForwards(ctx context.Context, client *ssh.Client, cfg config.TunnelConfig) ([]net.Listener, []string) {
+	if len(cfg.RemoteForwards) == 0 {
+		return nil, nil
+	}
+	listeners := make([]net.Listener, 0, len(cfg.RemoteForwards))
+	active := make([]string, 0, len(cfg.RemoteForwards))
+	for _, rfw := range cfg.RemoteForwards {
+		if rfw.RemotePort <= 0 || rfw.RemotePort > 65535 || rfw.LocalPort <= 0 || rfw.LocalPort > 65535 {
+			t.log("warn", "SSH 隧道 [%s] 跳过无效的远程转发规则 (-R): %+v", cfg.Name, rfw)
+			continue
+		}
+		bindAddr := strings.TrimSpace(rfw.BindAddr)
+		if bindAddr == "" {
+			bindAddr = "127.0.0.1"
+		}
+		localHost := strings.TrimSpace(rfw.RemoteHost)
+		if localHost == "" {
+			localHost = "127.0.0.1"
+		}
+		remoteListen := net.JoinHostPort(bindAddr, strconv.Itoa(rfw.RemotePort))
+		localTarget := net.JoinHostPort(localHost, strconv.Itoa(rfw.LocalPort))
+		ln, err := client.Listen("tcp", remoteListen)
+		if err != nil {
+			t.log("warn", "SSH 隧道 [%s] 启动远程转发 %s -> %s 失败: %v", cfg.Name, remoteListen, localTarget, err)
+			continue
+		}
+		listeners = append(listeners, ln)
+		active = append(active, fmt.Sprintf("%s -> %s", remoteListen, localTarget))
+		go t.serveRemoteForward(ctx, ln, localTarget)
+	}
+	return listeners, active
+}
+
+func (t *sshTunnel) serveRemoteForward(ctx context.Context, ln net.Listener, localTarget string) {
+	for {
+		remoteConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(rc net.Conn) {
+			defer rc.Close()
+			lc, err := net.DialTimeout("tcp", localTarget, 10*time.Second)
+			if err != nil {
+				t.log("warn", "SSH 远程转发连接本地目标 %s 失败: %v", localTarget, err)
+				return
+			}
+			defer lc.Close()
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				n, _ := io.Copy(lc, rc)
+				if cw, ok := lc.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+				if t.hub != nil && n > 0 {
+					t.hub.AddGlobalTraffic(0, n)
+				}
+			}()
+			n, _ := io.Copy(rc, lc)
+			if cw, ok := rc.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+			if t.hub != nil && n > 0 {
+				t.hub.AddGlobalTraffic(n, 0)
+			}
+			<-done
+		}(remoteConn)
+	}
+}
+
 func (t *sshTunnel) publishStatus() {
 	if t.hub == nil {
 		return
@@ -691,21 +845,27 @@ func (t *sshTunnel) publishStatus() {
 		activeFws = make([]string, len(t.activeForwards))
 		copy(activeFws, t.activeForwards)
 	}
+	var activeRemoteFws []string
+	if len(t.activeRemoteForwards) > 0 {
+		activeRemoteFws = make([]string, len(t.activeRemoteForwards))
+		copy(activeRemoteFws, t.activeRemoteForwards)
+	}
 	var connAt *time.Time
 	if t.connectedAt != nil {
 		cp := *t.connectedAt
 		connAt = &cp
 	}
 	st := monitor.TunnelStatus{
-		ID:             t.cfg.ID,
-		Name:           t.cfg.Name,
-		Host:           t.cfg.Host,
-		Port:           t.cfg.Port,
-		Username:       t.cfg.Username,
-		State:          t.state,
-		LocalSocksAddr: socksAddr,
-		ActiveForwards: activeFws,
-		ConnectedAt:    connAt,
+		ID:                   t.cfg.ID,
+		Name:                 t.cfg.Name,
+		Host:                 t.cfg.Host,
+		Port:                 t.cfg.Port,
+		Username:             t.cfg.Username,
+		State:                t.state,
+		LocalSocksAddr:       socksAddr,
+		ActiveForwards:       activeFws,
+		ActiveRemoteForwards: activeRemoteFws,
+		ConnectedAt:          connAt,
 		ReconnectCount: t.reconnectCount,
 		ActiveChannels: t.activeChannels.Load(),
 		BytesSent:      t.bytesSent.Load(),

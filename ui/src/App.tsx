@@ -24,6 +24,7 @@ import { TunnelsView } from './components/TunnelsView';
 import { V2RayView } from './components/V2RayView';
 import type {
   ConnectionInfo,
+  DiagnosticReport,
   LogEntry,
   Profile,
   RuleConfig,
@@ -69,7 +70,23 @@ export default function App() {
   const [backupOpen, setBackupOpen] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateInfo | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [diagOpen, setDiagOpen] = useState(false);
+  const [diagRunning, setDiagRunning] = useState(false);
+  const [diagReport, setDiagReport] = useState<DiagnosticReport | null>(null);
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
+
+  const handleRunDiagnostics = async () => {
+    setDiagOpen(true);
+    setDiagRunning(true);
+    try {
+      const report = await api.runNetworkDiagnostics();
+      setDiagReport(report);
+    } catch (e: any) {
+      notify(e.message || '网络诊断执行失败', false);
+    } finally {
+      setDiagRunning(false);
+    }
+  };
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -450,6 +467,9 @@ export default function App() {
                     <span>活动与近期连接 ({filteredConns.length})</span>
                   </div>
                   <div className="panel-tools">
+                    <button className="btn sm" onClick={handleRunDiagnostics} title="一键检测网卡冲突、V2Ray真连接、SSH端口与DNS状态">
+                      一键网络诊断
+                    </button>
                     <input
                       className="input sm"
                       placeholder="过滤进程 / 域名 / IP / 规则..."
@@ -464,6 +484,50 @@ export default function App() {
                     </button>
                   </div>
                 </div>
+                {((snapshot.speedHistory && snapshot.speedHistory.length > 1) ||
+                  (snapshot.topProcesses && snapshot.topProcesses.length > 0)) && (
+                  <div className="panel-subbar" style={{ gap: 14, padding: '6px 14px' }}>
+                    {snapshot.speedHistory && snapshot.speedHistory.length > 1 && (() => {
+                      const pts = snapshot.speedHistory;
+                      const maxVal = Math.max(1024, ...pts.map((p) => Math.max(p.tx, p.rx)));
+                      const w = 180;
+                      const h = 24;
+                      const toLine = (fn: (p: typeof pts[0]) => number) =>
+                        pts
+                          .map((p, idx) => {
+                            const x = (idx / Math.max(1, pts.length - 1)) * w;
+                            const y = h - (fn(p) / maxVal) * (h - 2) - 1;
+                            return `${x.toFixed(1)},${y.toFixed(1)}`;
+                          })
+                          .join(' ');
+                      return (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }} title="最近 60 秒实时上传(蓝)/下载(绿)速率曲线">
+                          <span className="muted" style={{ fontSize: 11 }}>60s 速率</span>
+                          <svg width={w} height={h} style={{ background: '#0b1120', borderRadius: 4, border: '1px solid var(--border)' }}>
+                            <polyline fill="none" stroke="#4ade80" strokeWidth="1.5" points={toLine((p) => p.rx)} />
+                            <polyline fill="none" stroke="#38bdf8" strokeWidth="1.5" points={toLine((p) => p.tx)} />
+                          </svg>
+                        </div>
+                      );
+                    })()}
+                    {snapshot.topProcesses && snapshot.topProcesses.length > 0 && (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0, flex: 1 }}>
+                        <span className="muted" style={{ fontSize: 11, flexShrink: 0 }}>流量排行:</span>
+                        {snapshot.topProcesses.slice(0, 5).map((ps) => (
+                          <span
+                            key={ps.processName}
+                            className="forward-chip"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => setConnFilter(ps.processName)}
+                            title={`${ps.processName}: ${ps.connections} 连接, ↑${formatBytes(ps.bytesSent)} ↓${formatBytes(ps.bytesRecv)}`}
+                          >
+                            {ps.processName} {formatBytes(ps.bytesSent + ps.bytesRecv)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="panel-body">
                   {filteredConns.length === 0 ? (
                     <div className="empty-state" style={{ padding: 28 }}>
@@ -674,6 +738,62 @@ export default function App() {
           }}
           onNotify={notify}
         />
+      )}
+
+      {diagOpen && (
+        <div className="modal-backdrop" onClick={() => setDiagOpen(false)}>
+          <div className="modal" style={{ maxWidth: 640 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <span>一键网络诊断（Network Doctor）</span>
+              <button className="btn sm" onClick={() => setDiagOpen(false)}>关闭</button>
+            </div>
+            <div className="modal-body">
+              {diagRunning ? (
+                <div className="empty-state" style={{ padding: 28 }}>正在检测网卡、V2Ray 真连接、SSH 端口冲突与 DNS 解析...</div>
+              ) : diagReport ? (
+                <>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5 }}>
+                    <strong>{diagReport.summary}</strong>
+                    <span className="muted mono">{diagReport.checkedAt}</span>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {diagReport.items.map((it, idx) => (
+                      <div
+                        key={idx}
+                        style={{
+                          background: '#0f172a',
+                          border: '1px solid var(--border)',
+                          borderRadius: 8,
+                          padding: '9px 12px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <strong style={{ fontSize: 13 }}>{it.name}</strong>
+                          <span className={`badge ${it.status === 'ok' ? 'green' : it.status === 'warn' ? 'amber' : 'red'}`}>
+                            {it.status === 'ok' ? '正常' : it.status === 'warn' ? '告警' : '异常'}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{it.detail}</div>
+                        {it.suggestion && (
+                          <div style={{ fontSize: 11.5, color: '#fbbf24' }}>建议：{it.suggestion}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              ) : null}
+            </div>
+            <div className="modal-footer">
+              <span className="muted" style={{ fontSize: 11.5 }}>检测不会修改现有代理配置</span>
+              <button className="btn primary" disabled={diagRunning} onClick={handleRunDiagnostics}>
+                重新诊断
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {toast && <div className={`toast ${toast.ok ? 'ok' : 'err'}`}>{toast.msg}</div>}

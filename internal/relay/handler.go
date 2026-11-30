@@ -347,8 +347,22 @@ func (h *Handler) handleDNSUDP(parentCtx context.Context, clientConn net.Conn, m
 	general := h.cfg.General
 	h.mu.RUnlock()
 
+	var customUpstream string
 	if qInfo, ok := dns.ParseDNSQuery(queryPkt); ok {
-		// FakeIP mode: synthesize A response for domains routed via proxy/tunnel
+		// 1. Custom Hosts override (A query)
+		if qInfo.QType == 1 && qInfo.Domain != "" && general.CustomHosts != "" {
+			if customIP := dns.LookupCustomHost(general.CustomHosts, qInfo.Domain); customIP != nil {
+				if resp := dns.BuildFakeDNSResponse(queryPkt, qInfo, customIP); len(resp) > 0 {
+					if h.dnsCache != nil {
+						h.dnsCache.Put(customIP.String(), qInfo.Domain, 10*time.Minute)
+					}
+					_, _ = clientConn.Write(resp)
+					return
+				}
+			}
+		}
+
+		// 2. FakeIP mode: synthesize A response for domains routed via proxy/tunnel
 		if general.FakeIPEnabled && h.fakeIPs != nil && qInfo.QType == 1 && qInfo.Domain != "" {
 			match := h.ruleEngine.Match(rules.Query{
 				ProcessName: meta.ProcessName,
@@ -364,10 +378,32 @@ func (h *Handler) handleDNSUDP(parentCtx context.Context, clientConn net.Conn, m
 				}
 			}
 		}
+
+		// 3. Domain-specific split DNS (e.g. *.corp.internal -> 10.0.0.53:53)
+		if qInfo.Domain != "" && general.DomainDNS != "" {
+			customUpstream = dns.MatchDomainDNS(general.DomainDNS, qInfo.Domain)
+		}
 	}
 
-	// Forward DNS query to real upstream DNS over physical NIC
-	upstreamDNS := general.UpstreamDNS
+	// 4. Encrypted DoH upstream (when no private domain DNS matched)
+	if customUpstream == "" && general.DoHEnabled && strings.TrimSpace(general.DoHURL) != "" {
+		dohCtx, cancel := context.WithTimeout(parentCtx, 4*time.Second)
+		respWire, err := dns.QueryDoH(dohCtx, general.DoHURL, queryPkt, h.directDialer)
+		cancel()
+		if err == nil && len(respWire) > 0 {
+			if general.DNSSniff && h.dnsCache != nil {
+				dns.SniffDNSResponse(respWire, h.dnsCache)
+			}
+			_, _ = clientConn.Write(respWire)
+			return
+		}
+	}
+
+	// 5. Forward DNS query to real upstream UDP DNS over physical NIC
+	upstreamDNS := customUpstream
+	if upstreamDNS == "" {
+		upstreamDNS = general.UpstreamDNS
+	}
 	if upstreamDNS == "" {
 		upstreamDNS = net.JoinHostPort(meta.DstIP.String(), "53")
 	}

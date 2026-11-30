@@ -36,6 +36,114 @@ export const SettingsView: React.FC<Props> = ({
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [updatingGeo, setUpdatingGeo] = useState(false);
   const [reloadingProfile, setReloadingProfile] = useState(false);
+  const [namedProfiles, setNamedProfiles] = useState<string[]>([]);
+  const [newProfileName, setNewProfileName] = useState('');
+  const [sysProxyBusy, setSysProxyBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+
+  const webdav = form.webdav || {
+    url: '',
+    username: '',
+    password: '',
+    passphrase: '',
+    remoteFile: 'myproxifier-sync.enc',
+  };
+
+  const setWebdav = (patch: Partial<typeof webdav>) => {
+    setForm((prev) => ({
+      ...prev,
+      webdav: {
+        url: '',
+        username: '',
+        password: '',
+        passphrase: '',
+        remoteFile: 'myproxifier-sync.enc',
+        ...(prev.webdav || {}),
+        ...patch,
+      },
+    }));
+  };
+
+  const handlePushSync = async () => {
+    setSyncing(true);
+    try {
+      await api.pushCloudSync(webdav);
+      onNotify('已使用 AES-256-GCM 加密并推送至 WebDAV 云端');
+    } catch (e: any) {
+      onNotify(e.message || '云同步上传失败', false);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handlePullSync = async () => {
+    setSyncing(true);
+    try {
+      const next = await api.pullCloudSync(webdav);
+      onProfileChange(next);
+      onRefreshSystemInfo();
+      onNotify('已从 WebDAV 拉取、解密并热应用云端配置');
+    } catch (e: any) {
+      onNotify(e.message || '云同步拉取失败', false);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  React.useEffect(() => {
+    api.listNamedProfiles().then((list) => setNamedProfiles(list || [])).catch(() => {});
+  }, []);
+
+  const handleSetSysProxy = async (mode: 'off' | 'global' | 'pac') => {
+    setSysProxyBusy(true);
+    try {
+      const next = await api.setSystemProxyMode(mode);
+      onProfileChange(next);
+      onRefreshSystemInfo();
+      const label = mode === 'off' ? '已清除 Windows 系统代理' : mode === 'global' ? '已启用全局系统代理 (WinINET)' : '已启用 PAC 自动分流模式';
+      onNotify(label);
+    } catch (e: any) {
+      onNotify(e.message || '切换系统代理失败', false);
+    } finally {
+      setSysProxyBusy(false);
+    }
+  };
+
+  const handleSaveNamedProfile = async () => {
+    if (!newProfileName.trim()) {
+      onNotify('请输入场景方案名称（如 公司办公 / 在家日常）', false);
+      return;
+    }
+    try {
+      const list = await api.saveNamedProfile(newProfileName.trim());
+      setNamedProfiles(list || []);
+      setNewProfileName('');
+      onNotify('已保存当前配置为场景方案');
+    } catch (e: any) {
+      onNotify(e.message || '保存场景失败', false);
+    }
+  };
+
+  const handleSwitchNamedProfile = async (name: string) => {
+    try {
+      const next = await api.switchNamedProfile(name);
+      onProfileChange(next);
+      onRefreshSystemInfo();
+      onNotify(`已热切换至场景方案 [${name}]`);
+    } catch (e: any) {
+      onNotify(e.message || '切换场景失败', false);
+    }
+  };
+
+  const handleDeleteNamedProfile = async (name: string) => {
+    try {
+      const list = await api.deleteNamedProfile(name);
+      setNamedProfiles(list || []);
+      onNotify(`已删除场景方案 [${name}]`);
+    } catch (e: any) {
+      onNotify(e.message || '删除场景失败', false);
+    }
+  };
 
   React.useEffect(() => {
     setForm({
@@ -302,6 +410,73 @@ export const SettingsView: React.FC<Props> = ({
 
           <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--accent)' }}>
+              系统代理双模式（免管理员/免 Wintun）与多场景方案
+            </div>
+            <div className="form-grid">
+              <div className="field full">
+                <label>Windows 系统代理模式（WinINET / PAC，可替代或配合 Wintun 使用）</label>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {(['off', 'global', 'pac'] as const).map((m) => {
+                    const active = (systemInfo?.systemProxyMode || form.systemProxyMode || 'off') === m;
+                    const label = m === 'off' ? '清除系统代理' : m === 'global' ? '自动配置系统代理 (WinINET)' : 'PAC 自动分流模式';
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        disabled={sysProxyBusy}
+                        className={`btn sm ${active ? 'primary' : ''}`}
+                        onClick={() => handleSetSysProxy(m)}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="field full">
+                <label>
+                  多场景配置方案（当前：{profile.general.activeProfileName || '默认'}）
+                </label>
+                <div className="input-row">
+                  <input
+                    className="input"
+                    placeholder="输入新场景名称，如：公司办公 / 在家日常 / 仅内网调试"
+                    value={newProfileName}
+                    onChange={(e) => setNewProfileName(e.target.value)}
+                  />
+                  <button type="button" className="btn primary" onClick={handleSaveNamedProfile}>
+                    保存当前为场景
+                  </button>
+                </div>
+                {namedProfiles.length > 0 && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
+                    {namedProfiles.map((name) => (
+                      <div key={name} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <button
+                          type="button"
+                          className={`btn sm ${profile.general.activeProfileName === name ? 'success' : ''}`}
+                          onClick={() => handleSwitchNamedProfile(name)}
+                        >
+                          切换：{name}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm danger"
+                          title={`删除场景 ${name}`}
+                          onClick={() => handleDeleteNamedProfile(name)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--accent)' }}>
               Wintun 透明拦截网卡与路由模式
             </div>
             <div className="form-grid">
@@ -394,6 +569,105 @@ export const SettingsView: React.FC<Props> = ({
                   value={form.fakeIpCidr}
                   onChange={(e) => setForm({ ...form, fakeIpCidr: e.target.value })}
                 />
+              </div>
+              <label className="checkbox-row field full" style={{ flexDirection: 'row' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.dohEnabled)}
+                  onChange={(e) => setForm({ ...form, dohEnabled: e.target.checked })}
+                />
+                启用加密 DNS (DoH, DNS-over-HTTPS)，防止运营商 DNS 劫持与污染
+              </label>
+              <div className="field full">
+                <label>DoH 服务器地址 (RFC 8484)</label>
+                <input
+                  className="input mono"
+                  placeholder="https://dns.alidns.com/dns-query"
+                  value={form.dohUrl || ''}
+                  onChange={(e) => setForm({ ...form, dohUrl: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>自定义 Hosts 映射（每行一条，支持通配符）</label>
+                <textarea
+                  className="textarea"
+                  placeholder={'172.17.31.15 db.corp.internal\n*.dev.local=192.168.10.20'}
+                  value={form.customHosts || ''}
+                  onChange={(e) => setForm({ ...form, customHosts: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>内网私有域分流 DNS（域名=DNS服务器）</label>
+                <textarea
+                  className="textarea"
+                  placeholder={'*.corp.internal=10.0.0.53:53\n*.office.local=192.168.1.2'}
+                  value={form.domainDns || ''}
+                  onChange={(e) => setForm({ ...form, domainDns: e.target.value })}
+                />
+              </div>
+            </div>
+          </section>
+
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--accent)' }}>
+              WebDAV 端到端加密云同步（AES-256-GCM，跨电脑无缝同步）
+            </div>
+            <div className="form-grid">
+              <div className="field full">
+                <label>WebDAV 目录或文件 URL（支持坚果云 / Nextcloud / Alist / 群晖等）</label>
+                <input
+                  className="input mono"
+                  placeholder="https://dav.jianguoyun.com/dav/MyProxifier/"
+                  value={webdav.url}
+                  onChange={(e) => setWebdav({ url: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>WebDAV 用户名</label>
+                <input
+                  className="input mono"
+                  value={webdav.username}
+                  onChange={(e) => setWebdav({ username: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>WebDAV 应用密码</label>
+                <input
+                  type="password"
+                  className="input"
+                  value={webdav.password}
+                  onChange={(e) => setWebdav({ password: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>端到端加密主密码（用于跨机加解密，务必牢记）</label>
+                <input
+                  type="password"
+                  className="input"
+                  placeholder="自定义同步密码"
+                  value={webdav.passphrase}
+                  onChange={(e) => setWebdav({ passphrase: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>远端加密文件名</label>
+                <input
+                  className="input mono"
+                  placeholder="myproxifier-sync.enc"
+                  value={webdav.remoteFile}
+                  onChange={(e) => setWebdav({ remoteFile: e.target.value })}
+                />
+              </div>
+              <div className="field full" style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+                <button type="button" className="btn primary" disabled={syncing} onClick={handlePushSync}>
+                  <Upload size={13} /> {syncing ? '同步中...' : '加密上传至云端'}
+                </button>
+                <button type="button" className="btn" disabled={syncing} onClick={handlePullSync}>
+                  <Download size={13} /> {syncing ? '同步中...' : '从云端拉取并热应用'}
+                </button>
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  全局快捷键 <code>Ctrl+Alt+P</code> 可随时一键开关透明拦截；重复双击程序自动唤醒已有托盘窗口
+                </span>
               </div>
             </div>
           </section>

@@ -35,6 +35,15 @@ func NewServer(addr string, svc *app.Service, staticAssets fs.FS) *Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/system", s.handleSystem)
 	mux.HandleFunc("/api/autostart", s.handleAutoStart)
+	mux.HandleFunc("/api/sysproxy", s.handleSysProxy)
+	mux.HandleFunc("/pac.js", s.handlePAC)
+	mux.HandleFunc("/api/profiles", s.handleNamedProfiles)
+	mux.HandleFunc("/api/profiles/switch", s.handleSwitchProfile)
+	mux.HandleFunc("/api/processes", s.handleRunningProcesses)
+	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
+	mux.HandleFunc("/api/window/show", s.handleShowWindow)
+	mux.HandleFunc("/api/sync/push", s.handleSyncPush)
+	mux.HandleFunc("/api/sync/pull", s.handleSyncPull)
 	mux.HandleFunc("/api/interception/toggle", s.handleToggleInterception)
 	mux.HandleFunc("/api/profile", s.handleProfile)
 	mux.HandleFunc("/api/profile/export", s.handleExportProfile)
@@ -50,7 +59,13 @@ func NewServer(addr string, svc *app.Service, staticAssets fs.FS) *Server {
 	mux.HandleFunc("/api/tunnels/action", s.handleTunnelAction)
 	mux.HandleFunc("/api/tunnels/test", s.handleTestTunnel)
 	mux.HandleFunc("/api/tunnels/parse", s.handleParseSSH)
+	mux.HandleFunc("/api/tunnels/import-ssh-config", s.handleImportSSHConfig)
+	mux.HandleFunc("/api/tunnels/conflicts", s.handleTunnelConflicts)
+	mux.HandleFunc("/api/tunnels/group", s.handleTunnelGroup)
 	mux.HandleFunc("/api/v2ray/settings", s.handleV2RaySettings)
+	mux.HandleFunc("/api/v2ray/failover", s.handleV2RayFailover)
+	mux.HandleFunc("/api/v2ray/allow-lan", s.handleV2RayAllowLAN)
+	mux.HandleFunc("/api/lan-ips", s.handleLANIPs)
 	mux.HandleFunc("/api/v2ray/nodes", s.handleV2RayNodes)
 	mux.HandleFunc("/api/v2ray/import", s.handleV2RayImport)
 	mux.HandleFunc("/api/v2ray/export", s.handleV2RayExport)
@@ -59,6 +74,9 @@ func NewServer(addr string, svc *app.Service, staticAssets fs.FS) *Server {
 	mux.HandleFunc("/api/v2ray/action", s.handleV2RayAction)
 	mux.HandleFunc("/api/v2ray/test", s.handleV2RayTest)
 	mux.HandleFunc("/api/v2ray/test-all", s.handleV2RayTestAll)
+	mux.HandleFunc("/api/v2ray/test-real", s.handleV2RayTestReal)
+	mux.HandleFunc("/api/v2ray/test-all-real", s.handleV2RayTestAllReal)
+	mux.HandleFunc("/api/v2ray/select-fastest", s.handleV2RaySelectFastest)
 	mux.HandleFunc("/api/routing/preset", s.handleRoutingPreset)
 	mux.HandleFunc("/api/rules", s.handleRules)
 	mux.HandleFunc("/api/rules/reorder", s.handleReorderRules)
@@ -113,6 +131,131 @@ func (s *Server) handleAutoStart(w http.ResponseWriter, r *http.Request) {
 	p, err := s.svc.SetAutoStart(body.Enabled)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleSysProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		writeJSON(w, http.StatusOK, map[string]string{"mode": s.svc.GetSystemProxyMode()})
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	p, err := s.svc.SetSystemProxyMode(req.Mode)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(s.svc.GetPACScript()))
+}
+
+func (s *Server) handleNamedProfiles(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.svc.ListNamedProfiles())
+	case http.MethodPost:
+		var req struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		list, err := s.svc.SaveNamedProfile(req.Name)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	case http.MethodDelete:
+		name := r.URL.Query().Get("name")
+		list, err := s.svc.DeleteNamedProfile(name)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, list)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleSwitchProfile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	p, err := s.svc.SwitchNamedProfile(req.Name)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleRunningProcesses(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.svc.ListRunningProcesses())
+}
+
+func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.svc.RunNetworkDiagnostics())
+}
+
+func (s *Server) handleShowWindow(w http.ResponseWriter, r *http.Request) {
+	s.svc.ShowWindow()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSyncPush(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var cfg config.WebDAVSyncConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.svc.PushCloudSync(cfg); err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSyncPull(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var cfg config.WebDAVSyncConfig
+	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	p, err := s.svc.PullCloudSync(cfg)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, p)
@@ -361,6 +504,74 @@ func (s *Server) handleV2RayTestAll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.svc.TestAllV2RayNodes())
 }
 
+func (s *Server) handleV2RayTestReal(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	writeJSON(w, http.StatusOK, s.svc.TestV2RayNodeReal(id))
+}
+
+func (s *Server) handleV2RayTestAllReal(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.svc.TestAllV2RayNodesReal())
+}
+
+func (s *Server) handleV2RaySelectFastest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	p, err := s.svc.SelectFastestV2RayNode()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleV2RayFailover(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		AutoFailover        bool   `json:"autoFailover"`
+		FailoverIntervalSec int    `json:"failoverIntervalSec"`
+		LatencyTestURL      string `json:"latencyTestUrl"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	p, err := s.svc.SaveV2RayFailoverSettings(req.AutoFailover, req.FailoverIntervalSec, req.LatencyTestURL)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleV2RayAllowLAN(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Allow bool `json:"allow"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	p, err := s.svc.SetV2RayAllowLAN(req.Allow)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleLANIPs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.svc.GetLANAddresses())
+}
+
 func (s *Server) handleRoutingPreset(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		writeJSON(w, http.StatusOK, map[string]string{"preset": s.svc.GetRoutingPreset()})
@@ -513,6 +724,54 @@ func (s *Server) handleParseSSH(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, cfg)
+}
+
+func (s *Server) handleImportSSHConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Path string `json:"path"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	res, err := s.svc.ImportOpenSSHConfig(req.Path)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTunnelConflicts(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	writeJSON(w, http.StatusOK, s.svc.CheckTunnelPortConflicts(id))
+}
+
+func (s *Server) handleTunnelGroup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Group  string `json:"group"`
+		Action string `json:"action"` // start | stop
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	var err error
+	if req.Action == "start" {
+		err = s.svc.StartTunnelGroup(req.Group)
+	} else {
+		err = s.svc.StopTunnelGroup(req.Group)
+	}
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
